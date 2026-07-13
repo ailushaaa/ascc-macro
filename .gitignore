@@ -1,0 +1,11 @@
+/gdip debug/
+/.vscode/
+/config.ini
+/logs/
+/reports/
+/tools/logs/
+/.venv/
+__pycache__/
+*.pyc
+*.log
+*.jsonl
