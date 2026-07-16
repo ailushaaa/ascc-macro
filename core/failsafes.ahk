@@ -116,6 +116,99 @@ CheckClaimButton() {
     return ImageSearchBase64(GetClaimButtonBase64())
 } ; checks for claim button UI
 
+NormalizeBlockingPopupText(rawText) {
+    normalized := StrUpper(String(rawText))
+    normalized := StrReplace(normalized, "`r", " ")
+    normalized := RegExReplace(normalized, "\s+", " ")
+    normalized := StrReplace(normalized, "0", "O")
+    normalized := StrReplace(normalized, "1", "I")
+    normalized := StrReplace(normalized, "|", "I")
+    return Trim(normalized)
+}
+
+ScaleClientPoint(referenceX, referenceY, clientWidth, clientHeight, referenceWidth := 1264, referenceHeight := 681) {
+    return Map(
+        "x", Round(referenceX * clientWidth / referenceWidth),
+        "y", Round(referenceY * clientHeight / referenceHeight)
+    )
+}
+
+ReadJoinEventPopupText(targetWindow) {
+    WinGetClientPos(, , &clientWidth, &clientHeight, targetWindow)
+    topLeft := ScaleClientPoint(420, 145, clientWidth, clientHeight)
+    bottomRight := ScaleClientPoint(840, 575, clientWidth, clientHeight)
+    return GameOCR.FromWindow(targetWindow, {
+        x: topLeft["x"],
+        y: topLeft["y"],
+        w: Max(1, bottomRight["x"] - topLeft["x"]),
+        h: Max(1, bottomRight["y"] - topLeft["y"]),
+        scale: 2
+    }).Text
+}
+
+IsJoinEventPopupText(rawText) {
+    normalized := NormalizeBlockingPopupText(rawText)
+    return InStr(normalized, "JOIN EVENT")
+        || (InStr(normalized, "NOTIFY ME") && InStr(normalized, "EVENT"))
+}
+
+DismissJoinEventPopup(targetWindow) {
+    rawText := ReadJoinEventPopupText(targetWindow)
+    if (!IsJoinEventPopupText(rawText)) {
+        return false
+    }
+
+    WinGetClientPos(, , &clientWidth, &clientHeight, targetWindow)
+    closePoint := ScaleClientPoint(474, 184, clientWidth, clientHeight)
+    MacroEventManager.Broadcast("StatusTextUpdated", "Closing Join Event notification...")
+    RunLogger.Event("join_event_popup_detected", Map(
+        "raw", SubStr(rawText, 1, 300),
+        "client_width", clientWidth,
+        "client_height", clientHeight,
+        "close_x", closePoint["x"],
+        "close_y", closePoint["y"]
+    ))
+
+    Loop 2 {
+        CustomClick(closePoint["x"], closePoint["y"])
+        RunLogger.Event("join_event_popup_close_click", Map(
+            "attempt", A_Index,
+            "x", closePoint["x"],
+            "y", closePoint["y"]
+        ))
+        Sleep(300)
+
+        verifyText := ReadJoinEventPopupText(targetWindow)
+        if (!IsJoinEventPopupText(verifyText)) {
+            RunLogger.Event("join_event_popup_dismissed", Map("attempt", A_Index))
+            return true
+        }
+    }
+
+    RunLogger.Event("join_event_popup_dismiss_failed")
+    return false
+}
+
+MaybeDismissBlockingPopups(intervalMs := 1000) {
+    static lastCheckedAt := 0
+    now := A_TickCount
+    if (lastCheckedAt > 0 && now - lastCheckedAt < intervalMs) {
+        return false
+    }
+    lastCheckedAt := now
+
+    targetWindow := "ahk_exe RobloxPlayerBeta.exe"
+    if !WinExist(targetWindow) {
+        return false
+    }
+    try {
+        return DismissJoinEventPopup(targetWindow)
+    } catch Error as err {
+        RunLogger.Event("join_event_popup_check_error", Map("error", err.Message))
+        return false
+    }
+}
+
 DismissBlockingPopups() {
     targetWindow := "ahk_exe RobloxPlayerBeta.exe"
     if !WinExist(targetWindow) {
@@ -123,8 +216,12 @@ DismissBlockingPopups() {
     }
 
     try {
-        popupText := OCR.FromWindow(targetWindow, {x: 300, y: 210, w: 700, h: 360}).Text
-        popupText := StrUpper(popupText)
+        if (DismissJoinEventPopup(targetWindow)) {
+            return true
+        }
+
+        popupText := GameOCR.FromWindow(targetWindow, {x: 300, y: 210, w: 700, h: 360, scale: 2}).Text
+        popupText := NormalizeBlockingPopupText(popupText)
 
         if (InStr(popupText, "OFFLINE") || InStr(popupText, "EARNINGS") || InStr(popupText, "NOT TODAY")) {
             MacroEventManager.Broadcast("StatusTextUpdated", "Dismissing blocking popup...")
@@ -132,7 +229,8 @@ DismissBlockingPopups() {
             Sleep(700)
             return true
         }
-    } catch {
+    } catch Error as err {
+        RunLogger.Event("blocking_popup_check_error", Map("error", err.Message))
         return false
     }
 

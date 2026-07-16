@@ -1,51 +1,386 @@
 #Requires AutoHotkey v2.0
 global CurrentLevel, LevelToStop, MACRO_STATE, IsFarming
+global ShowdownTargetProgress := ShowdownProgress()
+global TargetCycleMetrics := TargetCycleTiming()
+global ClaimSessionState := ClaimSession()
+global ClaimLifecycleListenerRegistered := RegisterClaimLifecycleListener()
+
+ResolveClaimSource(reason) {
+    reason := StrLower(String(reason))
+    if (InStr(reason, "defeat")) {
+        return "defeated"
+    }
+    if (InStr(reason, "risk")) {
+        return "risk_cashout"
+    }
+    return "target_completed"
+}
+
+ClaimSourceAllowsFreshCashOut(claimSource) {
+    return claimSource != "defeated"
+}
+
+ClaimClearWaitDecision(loadCardsVisible, repeatEnabled, timedOut) {
+    if (loadCardsVisible) {
+        return Map(
+            "action", repeatEnabled ? "repeat_on_verified" : "repeat_off_verified",
+            "end_reason", repeatEnabled ? "claimed_repeat_on" : "claimed_repeat_off",
+            "claim_verified", 1,
+            "next_state", repeatEnabled ? "LOADING_CARDS" : "IDLE"
+        )
+    }
+    if (timedOut) {
+        return Map(
+            "action", "timeout",
+            "end_reason", "abandoned_claim_clear_timeout",
+            "claim_verified", 0,
+            "next_state", "PREPARATION"
+        )
+    }
+    return Map("action", "wait", "end_reason", "", "claim_verified", 0, "next_state", "CLAIMING")
+}
+
+TargetMissingUiDecision(defeatAction, loadCardsVisible, missingCount, missingLimit := 10) {
+    if (defeatAction == "defeated") {
+        return "claiming"
+    }
+    if (defeatAction == "terminal_pending") {
+        return "defeat_pending"
+    }
+    if (loadCardsVisible) {
+        return "loading_cards"
+    }
+    return missingCount >= missingLimit ? "recovery" : "wait"
+}
+
+RegisterClaimLifecycleListener() {
+    MacroEventManager.Listen("FarmingStopped", ClearFreshTerminalClaim)
+    MacroEventManager.Listen("FarmingStopped", ClearEnemyTelemetryRun)
+    return true
+}
+
+ArmFreshTerminalClaim() {
+    global ClaimSessionState
+    ClaimSessionState.ArmFreshTerminal()
+}
+
+ClearFreshTerminalClaim(*) {
+    global ClaimSessionState
+    ClaimSessionState.ClearFreshTerminal()
+}
+
+ResetClaimSessionForNewRun() {
+    global ClaimSessionState
+    ClaimSessionState.ResetAll()
+}
+
+EmitClaimPhaseTiming() {
+    global ClaimSessionState
+    if (!ClaimSessionState.TimingActive || ClaimSessionState.TimingEmitted) {
+        return
+    }
+    ClaimSessionState.TimingEmitted := true
+    RunLogger.Event("claim_phase_timing", ClaimSessionState.BuildTiming())
+}
+
+BeginTargetCycleTiming() {
+    global IsAutoStop, IsRiskAutoStop, TargetCycleMetrics
+    ClearFreshTerminalClaim()
+    if (!IsAutoStop && !IsRiskAutoStop) {
+        TargetCycleMetrics.Reset()
+    } else {
+        TargetCycleMetrics.Disable()
+    }
+}
+
+MarkTargetCycleTiming(name, once := false) {
+    global TargetCycleMetrics
+    if (!TargetCycleMetrics.Active) {
+        return
+    }
+    if (once) {
+        TargetCycleMetrics.MarkOnce(name)
+    } else {
+        TargetCycleMetrics.Mark(name)
+    }
+}
+
+SetTargetCycleItemResult(result) {
+    global TargetCycleMetrics
+    TargetCycleMetrics.SetItemResult(result)
+}
+
+EmitTargetCycleTiming() {
+    global TargetCycleMetrics
+    if (!TargetCycleMetrics.Active || TargetCycleMetrics.Emitted) {
+        return
+    }
+    TargetCycleMetrics.Emitted := true
+    RunLogger.Event("target_cycle_timing", TargetCycleMetrics.BuildSummary(A_TickCount))
+}
 
 LoadCards() {
-    ; load settings from config.ini
+    ClearFreshTerminalClaim()
+    ResetEnemyTelemetryRun()
+    MarkTargetCycleTiming("card_selection_start")
     global IniFilePath
-    strongX := IniRead(IniFilePath, "LoadCards", "StrongX", 0)
-    strongY := IniRead(IniFilePath, "LoadCards", "StrongY", 0)
-    scrollAmount := IniRead(IniFilePath, "LoadCards", "ScrollAmount", 0)
-    weak1X := IniRead(IniFilePath, "LoadCards", "Weak1X", 0)
-    weak1Y := IniRead(IniFilePath, "LoadCards", "Weak1Y", 0)
-    weak2X := IniRead(IniFilePath, "LoadCards", "Weak2X", 0)
-    weak2Y := IniRead(IniFilePath, "LoadCards", "Weak2Y", 0)
-
     if (CheckIfDisconnected()) {
         HandleDisconnect()
     }
 
-    if (strongX == 0 || weak1X == 0) {
-        MacroEventManager.Broadcast("FarmingStopped")
-        MsgBox("Load Card Settings uncalibrated! Please calibrate them.")
-        return
+    preset := TeamPresetRepository.GetActive(IniFilePath)
+    if (!preset) {
+        errorMessage := "No team preset is configured. Create one in the main window first."
+        RunLogger.Event("card_selection_failed", Map("reason", errorMessage, "preset_id", ""))
+        MarkTargetCycleTiming("card_selection_end")
+        MsgBox(errorMessage, "Team Preset", "Icon!")
+        return Map("success", false, "status", "missing", "error", errorMessage)
+    }
+    if (!preset["valid"]) {
+        errorMessage := "Team preset '" preset["name"] "' is damaged: " preset["error"]
+        RunLogger.Event("card_selection_failed", Map("reason", preset["error"], "preset_id", preset["id"]))
+        MarkTargetCycleTiming("card_selection_end")
+        MsgBox(errorMessage, "Team Preset", "Icon!")
+        return Map("success", false, "status", "invalid", "error", errorMessage)
     }
 
-    CustomClick(strongX, strongY)
-    RunLogger.Event("load_card_click", Map("slot", "strong", "x", strongX, "y", strongY))
-    Sleep(10)
-    loop scrollAmount {
-            Send "{WheelDown 30}"
-            Sleep(40)
+    RunLogger.Event("card_selection_start", Map("source", "load_cards", "preset_id", preset["id"]))
+    callbacks := Map(
+        "prepare_origin", TeamPresetRuntimePrepareOrigin,
+        "prepare_scroll", TeamPresetRuntimePrepareScroll,
+        "scroll_down", TeamPresetRuntimeScrollDown,
+        "scroll_up", TeamPresetRuntimeScrollUp,
+        "click", TeamPresetRuntimeClick,
+        "read_team_count", ReadLoadCardsSelectedCount,
+        "sleep", TeamPresetRuntimeSleep,
+        "stop", TeamPresetRuntimeShouldStop,
+        "log", TeamPresetRuntimeLogAction.Bind(preset["id"]),
+        "origin_event", TeamPresetRuntimeOriginEvent.Bind(preset["id"]),
+        "scroll_batch", TeamPresetRuntimeScrollBatch.Bind(preset["id"]),
+        "slot_event", TeamPresetRuntimeSlotEvent.Bind(preset["id"]),
+        "retry_event", TeamPresetRuntimeRetryEvent.Bind(preset["id"])
+    )
+    result := TeamPresetExecutor.ExecuteVerified(preset["actions"], callbacks)
+    result["preset_id"] := preset["id"]
+    result["preset_name"] := preset["name"]
+    MarkTargetCycleTiming("card_selection_end")
+    if (!result["success"]) {
+        RunLogger.Event("card_selection_failed", Map(
+            "reason", result["error"],
+            "status", result["status"],
+            "preset_id", preset["id"]
+        ))
+        return result
     }
-    CustomClick(weak1X, weak1Y)
-    RunLogger.Event("load_card_click", Map("slot", "weak1", "x", weak1X, "y", weak1Y))
-    Sleep(10)
-    CustomClick(weak2X, weak2Y)
-    RunLogger.Event("load_card_click", Map("slot", "weak2", "x", weak2X, "y", weak2Y))
-    Sleep(20)
+    RunLogger.Event("card_selection_complete", Map(
+        "source", "load_cards",
+        "preset_id", preset["id"],
+        "action_count", result["actions_executed"]
+    ))
+    return result
 } ; loads the cards
 
+TeamPresetRuntimePrepareOrigin() {
+    TeamPresetRuntimePrepareScroll(660, 304)
+}
+
+TeamPresetRuntimePrepareScroll(referenceX, referenceY) {
+    targetWindow := "ahk_exe RobloxPlayerBeta.exe"
+    targetHwnd := WinExist(targetWindow)
+    if (!targetHwnd) {
+        throw Error("Roblox client closed during card selection.")
+    }
+    if (WinGetID("A") != targetHwnd) {
+        WinActivate(targetWindow)
+        if (!WinWaitActive(targetWindow, , 1)) {
+            throw Error("Could not focus Roblox before scrolling cards.")
+        }
+    }
+    WinGetClientPos(, , &clientWidth, &clientHeight, targetWindow)
+    if (clientWidth <= 0 || clientHeight <= 0) {
+        throw Error("Roblox client size is invalid.")
+    }
+    point := ScaleClientPoint(referenceX, referenceY, clientWidth, clientHeight)
+    MouseMove(point["x"], point["y"], 1)
+}
+
+TeamPresetRuntimeScrollDown(count) {
+    Send("{WheelDown " count "}")
+}
+
+TeamPresetRuntimeScrollUp(count) {
+    Send("{WheelUp " count "}")
+}
+
+TeamPresetRuntimeClick(referenceX, referenceY) {
+    targetWindow := "ahk_exe RobloxPlayerBeta.exe"
+    if (!WinExist(targetWindow)) {
+        throw Error("Roblox client closed during card selection.")
+    }
+    WinGetClientPos(, , &clientWidth, &clientHeight, targetWindow)
+    if (clientWidth <= 0 || clientHeight <= 0) {
+        throw Error("Roblox client size is invalid.")
+    }
+    point := ScaleClientPoint(referenceX, referenceY, clientWidth, clientHeight)
+    CustomClick(point["x"], point["y"])
+    MarkTargetCycleTiming("load_cards_click", true)
+}
+
+TeamPresetRuntimeSleep(milliseconds) {
+    Sleep(milliseconds)
+}
+
+TeamPresetRuntimeShouldStop() {
+    global IsFarming
+    return !IsFarming
+}
+
+TeamPresetRuntimeLogAction(presetId, action, index) {
+    fields := Map("source", "load_cards", "preset_id", presetId, "action_index", index, "type", action["type"])
+    if (action["type"] == "wheel") {
+        fields["direction"] := action["direction"]
+        fields["count"] := action["count"]
+    } else {
+        fields["x"] := action["x"]
+        fields["y"] := action["y"]
+    }
+    RunLogger.Event("card_selection_action", fields)
+}
+
+ReadLoadCardsSelectedCount() {
+    targetWindow := "ahk_exe RobloxPlayerBeta.exe"
+    if (!WinExist(targetWindow) || !CheckLoadCardsUI()) {
+        return -1
+    }
+    try {
+        ; The count is read from the Load Cards right panel; unparseable OCR is
+        ; deliberately a hard failure so replay never proceeds over a dirty team.
+        result := GameOCR.FromWindow(targetWindow, {x: 650, y: 70, w: 540, h: 430, scale: 2})
+        return TeamPresetParseSelectedCount(result.Text)
+    } catch Error as err {
+        RunLogger.Event("team_slot_count_error", Map("error", err.Message))
+        return -1
+    }
+}
+
+TeamPresetRuntimeOriginEvent(presetId, status, notches) {
+    RunLogger.Event("team_preset_scroll_origin", Map(
+        "source", "replay",
+        "preset_id", presetId,
+        "status", status,
+        "notches", notches
+    ))
+}
+
+TeamPresetRuntimeScrollBatch(presetId, direction, count, batchIndex, remaining) {
+    if (remaining > 0) {
+        return
+    }
+    RunLogger.Event("team_preset_scroll_batch", Map(
+        "preset_id", presetId,
+        "direction", direction,
+        "final_batch_count", count,
+        "batch_count", batchIndex
+    ))
+}
+
+TeamPresetRuntimeSlotEvent(presetId, phase, beforeCount, afterCount, attempt) {
+    accepted := phase == "select" ? afterCount == beforeCount + 1 : afterCount == beforeCount - 1
+    RunLogger.Event("team_preset_slot_transition", Map(
+        "preset_id", presetId,
+        "phase", phase,
+        "before_count", beforeCount,
+        "after_count", afterCount,
+        "attempt", attempt,
+        "accepted", accepted
+    ))
+}
+
+TeamPresetRuntimeRetryEvent(presetId, reason, selectedCount) {
+    RunLogger.Event("team_preset_clean_retry", Map(
+        "preset_id", presetId,
+        "reason", reason,
+        "selected_count", selectedCount
+    ))
+}
+
+WaitForShowdownReadyAfterEntry(loadCardsTimeoutMs := 700, showdownReadyTimeoutMs := 3000, pollIntervalMs := 60, loadCardsAlreadyGone := false) {
+    global IsFarming
+    startedAt := A_TickCount
+    transitionStartedAt := loadCardsAlreadyGone ? startedAt : 0
+    consecutiveShowdownReady := 0
+    lastDisconnectCheck := 0
+    Loop {
+        if (!IsFarming) {
+            return Map("status", "stopped", "ready", false)
+        }
+        if (A_TickCount - lastDisconnectCheck >= 250) {
+            lastDisconnectCheck := A_TickCount
+            if (CheckIfDisconnected()) {
+                HandleDisconnect()
+            }
+        }
+
+        if (!transitionStartedAt) {
+            loadCardsVisible := CheckLoadCardsUI()
+            if (!IsFarming) {
+                return Map("status", "stopped", "ready", false)
+            }
+            if (!loadCardsVisible) {
+                transitionStartedAt := A_TickCount
+            } else if (A_TickCount - startedAt >= loadCardsTimeoutMs) {
+                return Map("status", "load_cards_visible", "ready", false)
+            }
+        }
+
+        if (transitionStartedAt) {
+            showdownReady := CheckShowdownUI()
+            if (!IsFarming) {
+                return Map("status", "stopped", "ready", false)
+            }
+            if (showdownReady) {
+                consecutiveShowdownReady++
+                if (consecutiveShowdownReady >= 2) {
+                    return Map("status", "ready", "ready", true)
+                }
+            } else {
+                consecutiveShowdownReady := 0
+            }
+            if (A_TickCount - transitionStartedAt >= showdownReadyTimeoutMs) {
+                return Map("status", "showdown_timeout", "ready", false)
+            }
+        }
+        Sleep(pollIntervalMs)
+    }
+}
+
 EnterShowdownBattle() {
+    global IsFarming
+    MarkTargetCycleTiming("enter_showdown_start")
     targetWindow := "ahk_exe RobloxPlayerBeta.exe"
     if !WinExist(targetWindow) {
         return false
     }
 
     Loop 4 {
-        if (!CheckLoadCardsUI()) {
-            return true
+        if (!IsFarming) {
+            return false
+        }
+        if (CheckIfDisconnected()) {
+            HandleDisconnect()
+        }
+        loadCardsVisible := CheckLoadCardsUI()
+        if (!IsFarming) {
+            return false
+        }
+        if (!loadCardsVisible) {
+            readiness := WaitForShowdownReadyAfterEntry(700, 3000, 60, true)
+            if (readiness["ready"]) {
+                ConfirmTargetProgressNewRun()
+                MarkTargetCycleTiming("enter_showdown_end")
+                return true
+            }
+            return false
         }
 
         WinGetClientPos(&clientX, &clientY, &clientWidth, &clientHeight, targetWindow)
@@ -65,10 +400,18 @@ EnterShowdownBattle() {
             "client_width", clientWidth,
             "client_height", clientHeight
         ))
-        Sleep(700)
+        readiness := WaitForShowdownReadyAfterEntry()
+        if (readiness["ready"]) {
+            ConfirmTargetProgressNewRun()
+            MarkTargetCycleTiming("enter_showdown_end")
+            return true
+        }
+        if (readiness["status"] != "load_cards_visible") {
+            return false
+        }
     }
 
-    return !CheckLoadCardsUI()
+    return false
 }
 
 GetBattleItemSettings() {
@@ -91,7 +434,7 @@ CheckBattleItemsMenu() {
     FocusRoblox()
 
     try {
-        menuText := OCR.FromWindow(targetWindow, {x: 680, y: 215, w: 340, h: 310, scale: 2}).Text
+        menuText := GameOCR.FromWindow(targetWindow, {x: 680, y: 215, w: 340, h: 310, scale: 2}).Text
         menuText := StrUpper(menuText)
         menuText := StrReplace(menuText, "1", "I")
         menuText := StrReplace(menuText, "|", "I")
@@ -114,7 +457,7 @@ CheckBattleItemConfirmPopup(expectedText := "") {
     FocusRoblox()
 
     try {
-        popupText := OCR.FromWindow(targetWindow, {x: 450, y: 290, w: 360, h: 160, scale: 2}).Text
+        popupText := GameOCR.FromWindow(targetWindow, {x: 450, y: 290, w: 360, h: 160, scale: 2}).Text
         popupText := StrUpper(popupText)
         popupText := StrReplace(popupText, "0", "O")
         popupText := StrReplace(popupText, "1", "I")
@@ -221,212 +564,365 @@ UseSingleBattleItem(itemName, rowY, requiresCardSelect := false, confirmKeyword 
 }
 
 UseSelectedBattleItems() {
+    global IsFarming
+    MarkTargetCycleTiming("item_setup_start")
     settings := GetBattleItemSettings()
-    if (!settings["UseBattleItems"]) {
-        return
+    plan := BuildBattleItemPlan(settings)
+    result := NewBattleItemSetupResult(plan)
+    if (!plan["enabled"]) {
+        MarkTargetCycleTiming("item_setup_end")
+        SetTargetCycleItemResult(result)
+        return result
+    }
+    if (plan["selected_count"] == 0) {
+        RunLogger.Event("item_setup_skipped", Map("reason", "no_items_selected"))
+        MarkTargetCycleTiming("item_setup_end")
+        SetTargetCycleItemResult(result)
+        return result
     }
 
     DenyStaleBattleItemConfirms("before_item_setup")
-
-    selected := []
-    if (settings["UseItemLuck"]) {
-        selected.Push({name: "Item Luck Potion", y: 477, requiresCard: false, keyword: "ITEM"})
-    }
-    if (settings["UseCashProfit"]) {
-        selected.Push({name: "Cash Profit Potion", y: 426, requiresCard: false, keyword: "CASH"})
-    }
-    if (settings["UseHealthBoost"]) {
-        selected.Push({name: "Health Boost Potion", y: 326, requiresCard: true, keyword: ""})
-    }
-    if (settings["UseAttackBoost"]) {
-        selected.Push({name: "Attack Boost Potion", y: 376, requiresCard: true, keyword: ""})
-    }
-
-    if (!selected.Length) {
-        RunLogger.Event("item_setup_skipped", Map("reason", "no_items_selected"))
-        return
-    }
-
     MacroEventManager.Broadcast("StatusTextUpdated", "Using battle items...")
-    RunLogger.Event("item_setup_start", Map("count", selected.Length))
-    for item in selected {
+    RunLogger.Event("item_setup_start", Map("count", plan["selected_count"]))
+    for item in plan["selected"] {
         if (!IsFarming) {
+            result["status"] := "stopped"
             break
         }
+        result["attempted_count"]++
         CloseBattleItemsMenuIfOpen()
         Sleep(300)
-        UseSingleBattleItem(item.name, item.y, item.requiresCard, item.keyword)
+        if (UseSingleBattleItem(item.name, item.y, item.requiresCard, item.keyword)) {
+            result["used_count"]++
+        }
         Sleep(900)
     }
     CloseBattleItemsMenuIfOpen()
+    if (result["status"] != "stopped") {
+        result["status"] := "complete"
+    }
     RunLogger.Event("item_setup_end")
+    MarkTargetCycleTiming("item_setup_end")
+    SetTargetCycleItemResult(result)
+    return result
 }
 
-StartShowdownFight() {
+StartShowdownFight(itemSetupResult := unset) {
+    global IsAutoStop, IsRiskAutoStop, IsFarming
+    if (!IsAutoStop && !IsRiskAutoStop) {
+        cleanupRequired := !IsSet(itemSetupResult) || itemSetupResult["cleanup_required"]
+        if (cleanupRequired) {
+            DenyStaleBattleItemConfirms("before_start_fight")
+            CloseBattleItemsMenuIfOpen()
+            Sleep(600)
+        }
+        if (!IsFarming || !CheckShowdownUI()) {
+            return false
+        }
+        trustedStatus := FreshTargetBattlePreClickStatus()
+        started := BeginTargetBattleClick("start_fight_click", "ahk_exe RobloxPlayerBeta.exe", trustedStatus)
+        if (started) {
+            Sleep(30)
+        }
+        return started
+    }
+
     DenyStaleBattleItemConfirms("before_start_fight")
     CloseBattleItemsMenuIfOpen()
     Sleep(600)
+    if (!IsFarming) {
+        return false
+    }
     CustomClick(783, 496)
     RunLogger.Event("start_fight_click", Map("x", 783, "y", 496))
     Sleep(900)
+    return true
 }
 
 ClaimRewards() {
     global MACRO_STATE, IsFarming, CheckboxRepeat, CurrentLevel, LevelToStop, IsAutoStop, ForceClaimReason
+    global ClaimSessionState, ReconnectInProgress
     MacroEventManager.Broadcast("StatusTextUpdated", "Goal reached! Claiming...")
     forceClaim := ForceClaimReason != ""
-    RunLogger.Event("claim_start", Map("current_level", CurrentLevel, "target_level", LevelToStop, "auto_stop", IsAutoStop, "force_reason", ForceClaimReason))
-    claimFailCount := 0
+    claimSource := ResolveClaimSource(ForceClaimReason)
     claimStartTime := A_TickCount
+    targetWindow := "ahk_exe RobloxPlayerBeta.exe"
+    if (ClaimSourceAllowsFreshCashOut(claimSource)) {
+        freshFastCashOutPending := ClaimSessionState.ConsumeFreshCashOut(
+            IsFarming,
+            !!WinExist(targetWindow),
+            ReconnectInProgress,
+            MACRO_STATE
+        )
+    } else {
+        ClearFreshTerminalClaim()
+        freshFastCashOutPending := false
+    }
+    ClaimSessionState.BeginClaim(claimStartTime)
+    CaptureRewardSnapshot(targetWindow, CurrentLevel, "pre_claim", claimSource)
+    RunLogger.Event("claim_start", Map(
+        "current_level", CurrentLevel,
+        "target_level", LevelToStop,
+        "auto_stop", IsAutoStop,
+        "force_reason", ForceClaimReason,
+        "claim_source", claimSource,
+        "fresh_terminal_fast_path_pending", freshFastCashOutPending
+    ))
+    claimFailCount := 0
     cashOutClickedAt := 0
     forcedClaimClickCount := 0
-    loop {
-        try {
-            if (CheckIfDisconnected()) {
-                HandleDisconnect()
-            }
-
-            if (!IsFarming) {
-                MACRO_STATE := "IDLE"
-                break
-            }
-
-            if (!IsAutoStop && CurrentLevel <= LevelToStop && !forceClaim) {
-                MacroEventManager.Broadcast("StatusTextUpdated", "Claim blocked: current level " . CurrentLevel . "/" . LevelToStop)
-                MACRO_STATE := "FARM_LOOP"
-                break
-            }
-
-            if (!CheckClaimButton()) {
-                claimFailCount++
-
-                if (CheckLoadCardsUI()) {
-                    RecordRiskOutcome(ForceClaimReason, CurrentLevel)
-                    RunLogger.EndRun("claimed_load_cards_detected", Map("final_level", CurrentLevel, "claim_fail_count", claimFailCount))
-                    CurrentLevel := 0
-                    MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
-                    MACRO_STATE := "LOADING_CARDS"
+    lastDisconnectCheck := 0
+    try {
+        loop {
+            try {
+                if (!IsFarming) {
+                    ClearFreshTerminalClaim()
+                    MACRO_STATE := "IDLE"
                     break
                 }
 
-                if (cashOutClickedAt) {
-                    cashOutElapsed := A_TickCount - cashOutClickedAt
-
-                    if (cashOutElapsed < 900) {
-                        MacroEventManager.Broadcast("StatusTextUpdated", "Waiting for claim button...")
-                        Sleep(200)
+                if (freshFastCashOutPending) {
+                    freshFastCashOutPending := false
+                    if (IsFarming
+                        && MACRO_STATE == "CLAIMING"
+                        && !ReconnectInProgress
+                        && WinExist(targetWindow)) {
+                        CustomClick(782, 584)
+                        clickedAt := A_TickCount
+                        ClaimSessionState.MarkFreshTerminalFastPath()
+                        ClaimSessionState.MarkCashOutClick(clickedAt)
+                        MarkTargetCycleTiming("cashout_click", true)
+                        RunLogger.Event("cash_out_click", Map(
+                            "current_level", CurrentLevel,
+                            "attempt", 0,
+                            "fresh_terminal_fast_path", true
+                        ))
+                        cashOutClickedAt := clickedAt
+                        claimFailCount := 0
+                        Sleep(30)
                         continue
                     }
-
-                    if (forcedClaimClickCount < 3) {
-                        MacroEventManager.Broadcast("StatusTextUpdated", "Trying final claim click...")
-                        CustomClick(635, 511)
-                        forcedClaimClickCount++
-                        RunLogger.Event("forced_claim_click", Map("current_level", CurrentLevel, "attempt", forcedClaimClickCount, "elapsed_ms_after_cashout", cashOutElapsed))
-                        Sleep(500)
-                        continue
-                    }
-
-                    if (cashOutElapsed < 8000) {
-                        MacroEventManager.Broadcast("StatusTextUpdated", "Waiting for claim to finish...")
-                        Sleep(200)
-                        continue
-                    }
-
-                    RunLogger.AbandonRun("claim_timeout_after_cashout", Map("last_level", CurrentLevel, "claim_fail_count", claimFailCount, "forced_claim_clicks", forcedClaimClickCount))
-                    ForceClaimReason := ""
-                    CurrentLevel := 0
-                    MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
-                    MACRO_STATE := "PREPARATION"
-                    break
                 }
 
-                if (!CheckShowdownUI() && claimFailCount >= 4) {
-                    RunLogger.AbandonRun("claim_ui_missing", Map("last_level", CurrentLevel, "claim_fail_count", claimFailCount))
-                    ForceClaimReason := ""
-                    MACRO_STATE := "PREPARATION"
-                    break
-                }
-
-                if (claimFailCount >= 6 || A_TickCount - claimStartTime > 15000) {
-                    RunLogger.AbandonRun("claim_timeout", Map("last_level", CurrentLevel, "claim_fail_count", claimFailCount))
-                    ForceClaimReason := ""
-                    MACRO_STATE := "PREPARATION"
-                    break
-                }
-
-                CustomClick(782, 584)
-                RunLogger.Event("cash_out_click", Map("current_level", CurrentLevel, "attempt", claimFailCount))
-                cashOutClickedAt := A_TickCount
-                claimFailCount := 0
-                Sleep(300)
-            } else {
-                CustomClick(635, 511)
-                RunLogger.Event("claim_click", Map("current_level", CurrentLevel))
-                Highlight()
-                ToolTip()
-
-                MacroEventManager.Broadcast("StatusTextUpdated", "Waiting for UI to clear...")
-                waitStart := A_TickCount
-                claimFinished := false
-                Loop {
-                    if (!IsFarming) {
-                        MACRO_STATE := "IDLE"
-                        claimFinished := true
-                        break
-                    }
-
+                if (A_TickCount - lastDisconnectCheck >= 250) {
+                    lastDisconnectCheck := A_TickCount
                     if (CheckIfDisconnected()) {
                         HandleDisconnect()
                     }
-
-                    if (CheckboxRepeat.Value == 0) {
-                        IsFarming := false
-                        MACRO_STATE := "IDLE"
-                        RecordRiskOutcome(ForceClaimReason, CurrentLevel)
-                        RunLogger.EndRun("claimed_repeat_off", Map("final_level", CurrentLevel))
-                        ForceClaimReason := ""
-                        MacroEventManager.Broadcast("FarmingStopped")
-                        claimFinished := true
-                        break
-                    }
-
-                    if (CheckLoadCardsUI()) {
-                        finalLevel := CurrentLevel
-                        CurrentLevel := 0
-                        MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
-                        RecordRiskOutcome(ForceClaimReason, finalLevel)
-                        RunLogger.EndRun("claimed_repeat_on", Map("final_level", finalLevel))
-                        ForceClaimReason := ""
-                        MACRO_STATE := "LOADING_CARDS"
-                        claimFinished := true
-                        break
-                    }
-
-                    if (A_TickCount - waitStart > 8000) {
-                        RunLogger.AbandonRun("claim_clear_timeout", Map("last_level", CurrentLevel))
-                        ForceClaimReason := ""
-                        CurrentLevel := 0
-                        MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
-                        MACRO_STATE := "PREPARATION"
-                        claimFinished := true
-                        break
-                    }
-
-                    Sleep(200)
                 }
-                if (claimFinished) {
+                if (MaybeDismissBlockingPopups()) {
+                    continue
+                }
+
+                if (!IsAutoStop && CurrentLevel <= LevelToStop && !forceClaim) {
+                    MacroEventManager.Broadcast("StatusTextUpdated", "Claim blocked: current level " . CurrentLevel . "/" . LevelToStop)
+                    MACRO_STATE := "FARM_LOOP"
                     break
                 }
-            }
-        } catch Error as err {
-            if (err.Message == "GameReconnected") {
-                throw err
-            }
-            Sleep(500)
-        }
 
-        Sleep(20)
+                claimButtonVisible := CheckClaimButton()
+                if (!claimButtonVisible) {
+                    claimFailCount++
+
+                    if (CheckLoadCardsUI()) {
+                        ClaimSessionState.MarkLoadCardsVisible()
+                        MarkTargetCycleTiming("load_cards_visible")
+                        EmitTargetCycleTiming()
+                        RecordRiskOutcome(ForceClaimReason, CurrentLevel)
+                        EmitClaimPhaseTiming()
+                        RunLogger.EndRun("claimed_load_cards_detected", Map("final_level", CurrentLevel, "claim_fail_count", claimFailCount, "claim_source", claimSource))
+                        CurrentLevel := 0
+                        MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+                        ClearFreshTerminalClaim()
+                        MACRO_STATE := "LOADING_CARDS"
+                        break
+                    }
+
+                    if (claimSource == "defeated") {
+                        ; A defeat result already owns the final Claim button. Never
+                        ; probe the Victory Cash Out coordinate while that Claim is pending.
+                        if (A_TickCount - claimStartTime > 15000) {
+                            EmitClaimPhaseTiming()
+                            RunLogger.AbandonRun("defeat_claim_timeout", Map("last_level", CurrentLevel, "claim_source", claimSource))
+                            ForceClaimReason := ""
+                            ClearFreshTerminalClaim()
+                            MACRO_STATE := "PREPARATION"
+                            break
+                        }
+                        Sleep(200)
+                        continue
+                    }
+
+                    if (cashOutClickedAt) {
+                        cashOutElapsed := A_TickCount - cashOutClickedAt
+
+                        if (cashOutElapsed < 900) {
+                            MacroEventManager.Broadcast("StatusTextUpdated", "Waiting for claim button...")
+                            Sleep(40)
+                            continue
+                        }
+
+                        if (forcedClaimClickCount < 3) {
+                            if (!IsFarming || ReconnectInProgress || MACRO_STATE != "CLAIMING") {
+                                continue
+                            }
+                            MacroEventManager.Broadcast("StatusTextUpdated", "Trying final claim click...")
+                            CustomClick(635, 511)
+                            ClaimSessionState.MarkForcedAttempt()
+                            MarkTargetCycleTiming("forced_claim_attempt")
+                            forcedClaimClickCount++
+                            RunLogger.Event("forced_claim_click", Map("current_level", CurrentLevel, "attempt", forcedClaimClickCount, "elapsed_ms_after_cashout", cashOutElapsed))
+                            Sleep(500)
+                            continue
+                        }
+
+                        if (cashOutElapsed < 8000) {
+                            MacroEventManager.Broadcast("StatusTextUpdated", "Waiting for claim to finish...")
+                            Sleep(200)
+                            continue
+                        }
+
+                        EmitClaimPhaseTiming()
+                        RunLogger.AbandonRun("claim_timeout_after_cashout", Map("last_level", CurrentLevel, "claim_fail_count", claimFailCount, "forced_claim_clicks", forcedClaimClickCount))
+                        ForceClaimReason := ""
+                        CurrentLevel := 0
+                        MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+                        ClearFreshTerminalClaim()
+                        MACRO_STATE := "PREPARATION"
+                        break
+                    }
+
+                    if (claimFailCount >= 4 && !CheckShowdownUI()) {
+                        EmitClaimPhaseTiming()
+                        RunLogger.AbandonRun("claim_ui_missing", Map("last_level", CurrentLevel, "claim_fail_count", claimFailCount))
+                        ForceClaimReason := ""
+                        ClearFreshTerminalClaim()
+                        MACRO_STATE := "PREPARATION"
+                        break
+                    }
+
+                    if (claimFailCount >= 6 || A_TickCount - claimStartTime > 15000) {
+                        EmitClaimPhaseTiming()
+                        RunLogger.AbandonRun("claim_timeout", Map("last_level", CurrentLevel, "claim_fail_count", claimFailCount))
+                        ForceClaimReason := ""
+                        ClearFreshTerminalClaim()
+                        MACRO_STATE := "PREPARATION"
+                        break
+                    }
+
+                    if (!IsFarming || ReconnectInProgress || MACRO_STATE != "CLAIMING") {
+                        continue
+                    }
+                    CustomClick(782, 584)
+                    cashOutClickedAt := A_TickCount
+                    ClaimSessionState.MarkCashOutClick(cashOutClickedAt)
+                    MarkTargetCycleTiming("cashout_click", true)
+                    RunLogger.Event("cash_out_click", Map("current_level", CurrentLevel, "attempt", claimFailCount))
+                    claimFailCount := 0
+                } else {
+                    ClaimSessionState.MarkClaimVisible()
+                    if (!IsFarming || ReconnectInProgress || MACRO_STATE != "CLAIMING") {
+                        continue
+                    }
+                    CustomClick(635, 511)
+                    claimClickedAt := A_TickCount
+                    ClaimSessionState.MarkConfirmedClaimClick(claimClickedAt)
+                    MarkTargetCycleTiming("claim_click", true)
+                    RunLogger.Event("claim_click", Map("current_level", CurrentLevel, "claim_source", claimSource))
+                    Highlight()
+                    ToolTip()
+
+                    MacroEventManager.Broadcast("StatusTextUpdated", "Waiting for UI to clear...")
+                    waitStart := A_TickCount
+                    claimFinished := false
+                    Loop {
+                        if (!IsFarming) {
+                            ClearFreshTerminalClaim()
+                            MACRO_STATE := "IDLE"
+                            claimFinished := true
+                            break
+                        }
+
+                        if (A_TickCount - lastDisconnectCheck >= 250) {
+                            lastDisconnectCheck := A_TickCount
+                            if (CheckIfDisconnected()) {
+                                HandleDisconnect()
+                            }
+                        }
+
+                        claimClearDecision := ClaimClearWaitDecision(
+                            CheckLoadCardsUI(),
+                            CheckboxRepeat.Value != 0,
+                            A_TickCount - waitStart > 8000
+                        )
+
+                        if (claimClearDecision["action"] == "repeat_off_verified") {
+                            ClaimSessionState.MarkLoadCardsVisible()
+                            MarkTargetCycleTiming("load_cards_visible")
+                            IsFarming := false
+                            ClearFreshTerminalClaim()
+                            MACRO_STATE := "IDLE"
+                            RecordRiskOutcome(ForceClaimReason, CurrentLevel)
+                            EmitTargetCycleTiming()
+                            EmitClaimPhaseTiming()
+                            RunLogger.EndRun(claimClearDecision["end_reason"], Map(
+                                "final_level", CurrentLevel,
+                                "claim_source", claimSource,
+                                "claim_verified", claimClearDecision["claim_verified"]
+                            ))
+                            ForceClaimReason := ""
+                            MacroEventManager.Broadcast("FarmingStopped")
+                            claimFinished := true
+                            break
+                        }
+
+                        if (claimClearDecision["action"] == "repeat_on_verified") {
+                            ClaimSessionState.MarkLoadCardsVisible()
+                            finalLevel := CurrentLevel
+                            MarkTargetCycleTiming("load_cards_visible")
+                            EmitTargetCycleTiming()
+                            CurrentLevel := 0
+                            MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+                            RecordRiskOutcome(ForceClaimReason, finalLevel)
+                            EmitClaimPhaseTiming()
+                            RunLogger.EndRun(claimClearDecision["end_reason"], Map("final_level", finalLevel, "claim_source", claimSource))
+                            ForceClaimReason := ""
+                            ClearFreshTerminalClaim()
+                            MACRO_STATE := "LOADING_CARDS"
+                            claimFinished := true
+                            break
+                        }
+
+                        if (claimClearDecision["action"] == "timeout") {
+                            EmitClaimPhaseTiming()
+                            RunLogger.AbandonRun("claim_clear_timeout", Map("last_level", CurrentLevel))
+                            ForceClaimReason := ""
+                            CurrentLevel := 0
+                            MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+                            ClearFreshTerminalClaim()
+                            MACRO_STATE := "PREPARATION"
+                            claimFinished := true
+                            break
+                        }
+
+                        Sleep(40)
+                    }
+                    if (claimFinished) {
+                        break
+                    }
+                }
+            } catch Error as err {
+                if (err.Message == "GameReconnected") {
+                    ClearFreshTerminalClaim()
+                    throw err
+                }
+                Sleep(500)
+            }
+
+            Sleep(20)
+        }
+    } finally {
+        EmitClaimPhaseTiming()
     }
 }
 
@@ -456,7 +952,7 @@ CheckNextButtonText() {
         return false
     }
 
-    nextText := OCR.FromWindow(targetWindow, {x: 720, y: 455, w: 140, h: 85}).Text
+    nextText := GameOCR.FromWindow(targetWindow, {x: 720, y: 455, w: 140, h: 85}).Text
     nextText := StrUpper(nextText)
     nextText := StrReplace(nextText, "3", "E")
     nextText := StrReplace(nextText, "×", "X")
@@ -506,7 +1002,7 @@ CheckBossBattleButton() {
     }
 
     try {
-        buttonText := OCR.FromWindow(targetWindow, {x: 690, y: 500, w: 220, h: 65, scale: 2}).Text
+        buttonText := GameOCR.FromWindow(targetWindow, {x: 690, y: 500, w: 220, h: 65, scale: 2}).Text
         buttonText := StrUpper(buttonText)
         buttonText := StrReplace(buttonText, "8", "B")
         buttonText := StrReplace(buttonText, "0", "O")
@@ -526,7 +1022,7 @@ CheckShowdownVictoryText() {
     }
 
     try {
-        victoryText := OCR.FromWindow(targetWindow, {x: 350, y: 445, w: 520, h: 80, scale: 2}).Text
+        victoryText := GameOCR.FromWindow(targetWindow, {x: 350, y: 445, w: 520, h: 80, scale: 2}).Text
         victoryText := StrUpper(victoryText)
         victoryText := StrReplace(victoryText, "1", "I")
         victoryText := StrReplace(victoryText, "|", "I")
@@ -547,7 +1043,7 @@ CheckShowdownDefeatText() {
     try {
         ; Only scan the large final overlay title. The normal battle text can say
         ; "Enemy card was defeated", which must not be treated as a lost run.
-        resultText := OCR.FromWindow(targetWindow, {x: 420, y: 240, w: 430, h: 85, scale: 2}).Text
+        resultText := GameOCR.FromWindow(targetWindow, {x: 420, y: 240, w: 430, h: 85, scale: 2}).Text
         resultText := StrUpper(resultText)
         resultText := StrReplace(resultText, "0", "O")
         resultText := StrReplace(resultText, "1", "I")
@@ -558,6 +1054,279 @@ CheckShowdownDefeatText() {
     } catch {
         return false
     }
+}
+
+ReadShowdownBattleStatus(targetWindow) {
+    if !WinExist(targetWindow) {
+        return Map("state", "blank", "raw", "", "normalized", "")
+    }
+
+    try {
+        rawText := GameOCR.FromWindow(targetWindow, {x: 350, y: 445, w: 520, h: 80, scale: 2}).Text
+        return ClassifyShowdownBattleStatus(rawText)
+    } catch {
+        return Map("state", "blank", "raw", "", "normalized", "")
+    }
+}
+
+ReadTargetBattleStatus(targetWindow, checkDefeat := true) {
+    status := ReadShowdownBattleStatus(targetWindow)
+    if (checkDefeat && CheckShowdownDefeatText()) {
+        status["state"] := "defeat"
+        status["raw"] := "DEFEATED"
+        status["normalized"] := "DEFEATED"
+    }
+    return status
+}
+
+ConfirmTargetProgressNewRun() {
+    global IsAutoStop, IsRiskAutoStop, CurrentLevel, ShowdownTargetProgress
+    if (IsAutoStop || IsRiskAutoStop) {
+        return
+    }
+
+    ResetClaimSessionForNewRun()
+    ShowdownTargetProgress.ResetForNewRun()
+    MarkTargetCycleTiming("progress_reset")
+    CurrentLevel := ShowdownTargetProgress.LogicalLevel
+    MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+    RunLogger.Event("target_progress_reset", Map("logical_level", CurrentLevel))
+}
+
+ShouldLogResumeObservation(key, intervalMs := 30000) {
+    static lastLoggedAt := Map()
+    if (lastLoggedAt.Has(key) && A_TickCount - lastLoggedAt[key] < intervalMs) {
+        return false
+    }
+    lastLoggedAt[key] := A_TickCount
+    return true
+}
+
+ShouldLogResumeUnresolved(intervalMs := 15000) {
+    static lastLoggedAt := 0
+    if (lastLoggedAt > 0 && A_TickCount - lastLoggedAt < intervalMs) {
+        return false
+    }
+    lastLoggedAt := A_TickCount
+    return true
+}
+
+ReadResumeBattleLevelConsensus(targetWindow, timeoutMs := 10000) {
+    global IsFarming
+    regions := [
+        {x: 245, y: 195, w: 300, h: 55},
+        {x: 230, y: 175, w: 330, h: 80},
+        {x: 255, y: 205, w: 220, h: 35},
+        {x: 240, y: 185, w: 360, h: 75}
+    ]
+    consensus := ResumeLevelConsensus()
+    startedAt := A_TickCount
+
+    while (IsFarming && A_TickCount - startedAt < timeoutMs) {
+        observations := []
+        for regionIndex, region in regions {
+            if (!IsFarming) {
+                break
+            }
+
+            rawText := ""
+            try {
+                rawText := GameOCR.FromWindow(targetWindow, {
+                    x: region.x,
+                    y: region.y,
+                    w: region.w,
+                    h: region.h,
+                    scale: 2
+                }).Text
+            } catch {
+                rawText := ""
+            }
+
+            parsed := ParseResumeBattleLevel(rawText)
+            if (parsed["candidate"] == 0) {
+                continue
+            }
+
+            observation := Map(
+                "region_index", regionIndex,
+                "raw", rawText,
+                "candidate", parsed["candidate"],
+                "method", parsed["method"]
+            )
+            observations.Push(observation)
+            logKey := regionIndex . "|" . parsed["candidate"] . "|" . parsed["method"] . "|" . rawText
+            if (ShouldLogResumeObservation(logKey)) {
+                RunLogger.Event("target_resume_level_observed", Map(
+                    "region_index", regionIndex,
+                    "raw", rawText,
+                    "candidate", parsed["candidate"],
+                    "method", parsed["method"]
+                ))
+            }
+        }
+
+        consensus.ObserveRound(observations)
+        resolution := consensus.Resolve()
+        if (resolution["resolved"]) {
+            resolution["elapsed_ms"] := A_TickCount - startedAt
+            return resolution
+        }
+        Sleep(200)
+    }
+
+    resolution := consensus.Resolve()
+    resolution["elapsed_ms"] := A_TickCount - startedAt
+    return resolution
+}
+
+InitializeTargetProgressFromExistingRun(targetWindow) {
+    global CurrentLevel, LevelToStop, IsFarming, MACRO_STATE, ForceClaimReason, ShowdownTargetProgress
+    if (ShowdownTargetProgress.Initialized || !IsFarming) {
+        return ShowdownTargetProgress.Initialized
+    }
+
+    resolution := ReadResumeBattleLevelConsensus(targetWindow)
+    if (!IsFarming) {
+        return false
+    }
+    if (!resolution["resolved"]) {
+        if (ShouldLogResumeUnresolved()) {
+            RunLogger.Event("target_resume_level_unresolved", Map(
+                "elapsed_ms", resolution["elapsed_ms"],
+                "observed_candidates", resolution["observed_candidates"]
+            ))
+        }
+        MacroEventManager.Broadcast("StatusTextUpdated", "Waiting for a reliable Battle level...")
+        return false
+    }
+
+    status := ReadTargetBattleStatus(targetWindow)
+    if (!IsFarming) {
+        return false
+    }
+    initialized := ShowdownTargetProgress.InitializeFromExistingRun(
+        resolution["candidate"],
+        status["state"],
+        status["raw"],
+        LevelToStop
+    )
+    resumeCompletedLevel := ResumeEnemyTelemetryLevel(resolution["candidate"], status["state"])
+    if (resumeCompletedLevel > 0
+        && resumeCompletedLevel == initialized.Get("last_completed_level", 0)) {
+        CaptureEnemyWaveSnapshot(resumeCompletedLevel, "resume_terminal", status["state"], targetWindow)
+        if (!IsFarming) {
+            return false
+        }
+        if (CheckIfDisconnected()) {
+            HandleDisconnect()
+            return false
+        }
+    }
+    CurrentLevel := ShowdownTargetProgress.LogicalLevel
+    MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+    RunLogger.Event("target_resume_level_resolved", Map(
+        "logical_level", CurrentLevel,
+        "method", resolution["method"],
+        "exact_rounds", resolution["exact_rounds"],
+        "fuzzy_rounds", resolution["fuzzy_rounds"],
+        "distinct_regions", resolution["distinct_regions"]
+    ))
+
+    if (initialized["action"] == "target_completed") {
+        ClearFreshTerminalClaim()
+        CurrentLevel := ShowdownTargetProgress.FinalLevel
+        MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+        ForceClaimReason := "target_battle_completed"
+        RunLogger.Event("target_battle_completed", Map(
+            "completed_level", ShowdownTargetProgress.FinalLevel,
+            "target_level", LevelToStop,
+            "result_type", ShowdownTargetProgress.FinalResultType,
+            "raw", ShowdownTargetProgress.FinalRaw
+        ))
+        ArmFreshTerminalClaim()
+        MACRO_STATE := "CLAIMING"
+        return true
+    }
+
+    if (initialized["action"] == "defeated") {
+        TransitionTargetDefeatToClaim(targetWindow, "resume")
+        return true
+    }
+
+    if (initialized["action"] == "battle_in_progress") {
+        MacroEventManager.Broadcast("StatusTextUpdated", "Resumed Battle " . CurrentLevel . "; waiting for result...")
+        return true
+    }
+
+    BeginNextTargetBattle(targetWindow, status)
+    return true
+}
+
+BeginTargetBattleClick(clickEvent, targetWindow := "ahk_exe RobloxPlayerBeta.exe", preClickStatus := unset) {
+    global IsFarming, LevelToStop, ShowdownTargetProgress
+    if (!IsFarming || !ShowdownTargetProgress.Initialized || ShowdownTargetProgress.BattleInProgress || ShowdownTargetProgress.FinalOutcome != "") {
+        return false
+    }
+
+    if (!IsSet(preClickStatus)) {
+        preClickStatus := ReadTargetBattleStatus(targetWindow)
+    }
+    if (!IsFarming) {
+        return false
+    }
+    if (!IsFarming || ShowdownTargetProgress.BattleInProgress || ShowdownTargetProgress.FinalOutcome != "") {
+        return false
+    }
+    started := ShowdownTargetProgress.BeginBattle(preClickStatus["state"], preClickStatus["raw"])
+    if (!started["started"]) {
+        return false
+    }
+
+    if (!IsFarming) {
+        ShowdownTargetProgress.CancelBattleStart()
+        return false
+    }
+    clickCompleted := false
+    try {
+        CustomClick(783, 496)
+        clickCompleted := true
+        MarkTargetCycleTiming("first_battle_started", true)
+        RunLogger.Event("battle_started", Map(
+            "level", started["level"],
+            "pre_click_status", started["pre_click_status"]
+        ))
+        RunLogger.Event(clickEvent, Map(
+            "x", 783,
+            "y", 496,
+            "level", started["level"],
+            "target_level", LevelToStop
+        ))
+
+        if (started["result_armed"]) {
+            RunLogger.Event("battle_result_armed", Map(
+                "level", started["level"],
+                "observed_state", started["pre_click_status"],
+                "raw", started["raw"]
+            ))
+        }
+    } catch Error as err {
+        if (!clickCompleted) {
+            ShowdownTargetProgress.CancelBattleStart()
+        }
+        throw err
+    }
+    return true
+}
+
+BeginNextTargetBattle(targetWindow, preClickStatus := unset) {
+    global IsFarming
+    if (!IsFarming) {
+        return false
+    }
+    if (IsSet(preClickStatus)) {
+        return BeginTargetBattleClick("next_click", targetWindow, preClickStatus)
+    }
+    return BeginTargetBattleClick("next_click", targetWindow)
 }
 
 ExtractShowdownLevel(scanned_text) {
@@ -600,7 +1369,7 @@ ReadCurrentShowdownLevel(targetWindow, &ocrText) {
     ]
 
     for region in regions {
-        candidateText := OCR.FromWindow(targetWindow, {x: region.x, y: region.y, w: region.w, h: region.h, scale: 2}).Text
+        candidateText := GameOCR.FromWindow(targetWindow, {x: region.x, y: region.y, w: region.w, h: region.h, scale: 2}).Text
         levelText := ExtractShowdownLevel(candidateText)
         if (levelText != "") {
             ocrText := candidateText
@@ -608,7 +1377,7 @@ ReadCurrentShowdownLevel(targetWindow, &ocrText) {
         }
     }
 
-    ocrText := OCR.FromWindow(targetWindow, {x: regions[1].x, y: regions[1].y, w: regions[1].w, h: regions[1].h, scale: 2}).Text
+    ocrText := GameOCR.FromWindow(targetWindow, {x: regions[1].x, y: regions[1].y, w: regions[1].w, h: regions[1].h, scale: 2}).Text
     return ""
 }
 
@@ -618,11 +1387,11 @@ LogTrainingSnapshot(targetWindow, level, phase) {
     }
 
     try {
-        battleText := OCR.FromWindow(targetWindow, {x: 245, y: 195, w: 300, h: 55, scale: 2}).Text
-        teamText := OCR.FromWindow(targetWindow, {x: 260, y: 275, w: 380, h: 190, scale: 2}).Text
-        enemyText := OCR.FromWindow(targetWindow, {x: 670, y: 245, w: 360, h: 225, scale: 2}).Text
-        rewardText := OCR.FromWindow(targetWindow, {x: 250, y: 505, w: 420, h: 115, scale: 2}).Text
-        actionText := OCR.FromWindow(targetWindow, {x: 360, y: 470, w: 520, h: 85, scale: 2}).Text
+        battleText := GameOCR.FromWindow(targetWindow, {x: 245, y: 195, w: 300, h: 55, scale: 2}).Text
+        teamText := GameOCR.FromWindow(targetWindow, {x: 260, y: 275, w: 380, h: 190, scale: 2}).Text
+        enemyText := GameOCR.FromWindow(targetWindow, {x: 670, y: 245, w: 360, h: 225, scale: 2}).Text
+        rewardText := GameOCR.FromWindow(targetWindow, {x: 250, y: 505, w: 420, h: 115, scale: 2}).Text
+        actionText := GameOCR.FromWindow(targetWindow, {x: 360, y: 470, w: 520, h: 85, scale: 2}).Text
 
         RunLogger.EventAt("Basic", "training_snapshot", Map(
             "level", level,
@@ -639,6 +1408,56 @@ LogTrainingSnapshot(targetWindow, level, phase) {
     } catch Error as err {
         RunLogger.EventAt("Basic", "training_snapshot_error", Map("level", level, "phase", phase, "error", err.Message))
     }
+}
+
+CaptureRewardSnapshot(targetWindow, level, phase, claimSource := "") {
+    if (!RunLogger.Enabled("Basic") || !WinExist(targetWindow)) {
+        return false
+    }
+    try {
+        rewardText := GameOCR.FromWindow(targetWindow, {x: 250, y: 505, w: 420, h: 115, scale: 2}).Text
+        actionText := GameOCR.FromWindow(targetWindow, {x: 360, y: 470, w: 520, h: 85, scale: 2}).Text
+        RunLogger.EventAt("Basic", "training_snapshot", Map(
+            "level", Integer(level),
+            "phase", phase,
+            "claim_source", claimSource,
+            "snapshot_kind", "reward_only",
+            "battle_raw", "",
+            "team_raw", "",
+            "enemy_raw", "",
+            "reward_raw", rewardText,
+            "action_raw", actionText,
+            "next_button", "",
+            "boss_button", "",
+            "victory", ""
+        ))
+        return true
+    } catch Error as err {
+        RunLogger.EventAt("Basic", "training_snapshot_error", Map(
+            "level", Integer(level),
+            "phase", phase,
+            "snapshot_kind", "reward_only",
+            "error", err.Message
+        ))
+        return false
+    }
+}
+
+TransitionTargetDefeatToClaim(targetWindow, transitionSource := "live") {
+    global CurrentLevel, MACRO_STATE, ForceClaimReason, ShowdownTargetProgress
+    ClearFreshTerminalClaim()
+    CurrentLevel := ShowdownTargetProgress.FinalLevel
+    MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+    ForceClaimReason := "defeat_text_seen"
+    CaptureRewardSnapshot(targetWindow, CurrentLevel, "defeat_before_claim", "defeated")
+    RunLogger.Event("battle_defeated", Map(
+        "active_level", ShowdownTargetProgress.FinalLevel,
+        "raw", ShowdownTargetProgress.FinalRaw,
+        "transition_source", transitionSource,
+        "claim_source", "defeated"
+    ))
+    MACRO_STATE := "CLAIMING"
+    return true
 }
 
 ShouldRejectLevelRegression(observedLevel, lastReliableLevel, rawText) {
@@ -773,8 +1592,8 @@ ReadRiskStats(targetWindow) {
     }
 
     try {
-        teamText := OCR.FromWindow(targetWindow, {x: 260, y: 275, w: 380, h: 190, scale: 2}).Text
-        enemyText := OCR.FromWindow(targetWindow, {x: 670, y: 245, w: 360, h: 225, scale: 2}).Text
+        teamText := GameOCR.FromWindow(targetWindow, {x: 260, y: 275, w: 380, h: 190, scale: 2}).Text
+        enemyText := GameOCR.FromWindow(targetWindow, {x: 670, y: 245, w: 360, h: 225, scale: 2}).Text
         stats["team_raw"] := teamText
         stats["enemy_raw"] := enemyText
 
@@ -958,12 +1777,264 @@ RiskAutoShouldClaim(stableLevel, targetWindow, logSnapshot := false) {
 
 
 ; === FARMING LOOPS ===
+RunTargetLevelFarmLoop() {
+    global CurrentLevel, LevelToStop, IsFarming, MACRO_STATE, ForceClaimReason, ShowdownTargetProgress
+    targetWindow := "ahk_exe RobloxPlayerBeta.exe"
+
+    if (ShowdownTargetProgress.FinalOutcome == "target_completed") {
+        ClearFreshTerminalClaim()
+        CurrentLevel := ShowdownTargetProgress.FinalLevel
+        MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+        ForceClaimReason := "target_battle_completed"
+        MACRO_STATE := "CLAIMING"
+        return
+    }
+    if (ShowdownTargetProgress.FinalOutcome == "defeated") {
+        TransitionTargetDefeatToClaim(targetWindow, "persisted_outcome")
+        return
+    }
+
+    if (!ShowdownTargetProgress.Initialized) {
+        if (CheckIfDisconnected()) {
+            HandleDisconnect()
+        }
+        if (!InitializeTargetProgressFromExistingRun(targetWindow)) {
+            return
+        }
+        if (ShowdownTargetProgress.FinalOutcome != "" || MACRO_STATE == "CLAIMING" || !IsFarming) {
+            return
+        }
+    }
+
+    if (ShowdownTargetProgress.Initialized
+        && !ShowdownTargetProgress.BattleInProgress
+        && ShowdownTargetProgress.FinalOutcome == "") {
+        BeginNextTargetBattle(targetWindow)
+    }
+
+    showdownUiFailCount := 0
+    lastStatusCheck := 0
+    lastUiCheck := 0
+    lastDefeatCheck := 0
+    lastDisconnectCheck := 0
+    timings := GetTimingProfile()
+    ocrIntervalMs := 50
+    uiCheckIntervalMs := 250
+    defeatCheckIntervalMs := 150
+    uiMissingSleepMs := timings["ui_missing_sleep"]
+    stallMs := timings["stall_ms"]
+
+    Loop {
+        if (!IsFarming) {
+            break
+        }
+
+        try {
+            if (A_TickCount - lastDisconnectCheck >= 250) {
+                lastDisconnectCheck := A_TickCount
+                if (CheckIfDisconnected()) {
+                    HandleDisconnect()
+                }
+            }
+            if (!IsFarming) {
+                break
+            }
+            if (MaybeDismissBlockingPopups()) {
+                showdownUiFailCount := 0
+                continue
+            }
+
+            if (A_TickCount - lastStatusCheck < ocrIntervalMs) {
+                Sleep(20)
+                continue
+            }
+            lastStatusCheck := A_TickCount
+
+            if (A_TickCount - lastUiCheck >= uiCheckIntervalMs) {
+                lastUiCheck := A_TickCount
+                if (!CheckShowdownUI()) {
+                    missingStatus := ReadTargetBattleStatus(targetWindow, true)
+                    missingObservation := missingStatus["state"] == "defeat"
+                        ? ShowdownTargetProgress.ObserveStatus(missingStatus["state"], missingStatus["raw"], LevelToStop)
+                        : Map("action", "none", "confirmation_count", 0)
+                    missingDecision := TargetMissingUiDecision(
+                        missingObservation["action"],
+                        false,
+                        showdownUiFailCount + 1
+                    )
+                    if (missingStatus["state"] == "defeat") {
+                        RunLogger.Event("defeat_confirmation_while_ui_missing", Map(
+                            "action", missingObservation["action"],
+                            "confirmation_count", missingObservation.Get("confirmation_count", 0),
+                            "raw", missingStatus["raw"]
+                        ))
+                        if (missingDecision == "claiming") {
+                            TransitionTargetDefeatToClaim(targetWindow, "showdown_ui_missing")
+                            return
+                        }
+                        ; A first defeat observation is pending confirmation and must
+                        ; not count toward generic Showdown recovery.
+                        Sleep(200)
+                        continue
+                    }
+                    if (CheckLoadCardsUI()) {
+                        RunLogger.AbandonRun("load_cards_seen_in_farm_loop", Map("last_level", CurrentLevel))
+                        CurrentLevel := 0
+                        MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+                        ClearFreshTerminalClaim()
+                        MACRO_STATE := "LOADING_CARDS"
+                        break
+                    }
+
+                    if (DismissBlockingPopups()) {
+                        showdownUiFailCount := 0
+                        continue
+                    }
+
+                    showdownUiFailCount++
+                    if (showdownUiFailCount == 1 || showdownUiFailCount == 5 || showdownUiFailCount == 10) {
+                        RunLogger.Event("showdown_ui_missing", Map("count", showdownUiFailCount, "last_level", CurrentLevel))
+                    }
+                    Sleep(uiMissingSleepMs)
+
+                    if (showdownUiFailCount >= 10) {
+                        MacroEventManager.Broadcast("StatusTextUpdated", "Showdown UI not found! Running AutoSetup...")
+                        Highlight()
+                        RunLogger.Event("recovery_autosetup_start", Map("reason", "showdown_ui_missing"))
+                        RunLogger.AbandonRun("showdown_ui_missing", Map("last_level", CurrentLevel, "missing_count", showdownUiFailCount))
+                        TheSetup3()
+                        ClearFreshTerminalClaim()
+                        MACRO_STATE := "PREPARATION"
+                        break
+                    }
+                    continue
+                }
+                showdownUiFailCount := 0
+            }
+
+            if (ShowdownTargetProgress.Initialized
+                && !ShowdownTargetProgress.BattleInProgress
+                && ShowdownTargetProgress.FinalOutcome == "") {
+                BeginNextTargetBattle(targetWindow)
+                continue
+            }
+
+            checkDefeat := A_TickCount - lastDefeatCheck >= defeatCheckIntervalMs
+            if (checkDefeat) {
+                lastDefeatCheck := A_TickCount
+            }
+            status := ReadTargetBattleStatus(targetWindow, checkDefeat)
+            observation := ShowdownTargetProgress.ObserveStatus(status["state"], status["raw"], LevelToStop)
+            action := observation["action"]
+
+            if (action == "armed") {
+                RunLogger.Event("battle_result_armed", Map(
+                    "level", ShowdownTargetProgress.ActiveBattleLevel,
+                    "observed_state", status["state"],
+                    "raw", status["raw"]
+                ))
+            } else if (action == "stale_terminal") {
+                if (ShowdownTargetProgress.ShouldLogStale()) {
+                    RunLogger.Event("stale_terminal_ignored", Map(
+                        "active_level", ShowdownTargetProgress.ActiveBattleLevel,
+                        "terminal_state", status["state"],
+                        "raw", status["raw"]
+                    ))
+                }
+            } else if (action == "terminal_pending") {
+                RunLogger.Event("battle_terminal_pending", Map(
+                    "level", ShowdownTargetProgress.ActiveBattleLevel,
+                    "terminal_state", status["state"],
+                    "confirmation_count", observation["confirmation_count"],
+                    "raw", status["raw"]
+                ))
+            } else if (action == "completed") {
+                completedLevel := observation["completed_level"]
+                CurrentLevel := observation["next_logical_level"]
+                MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+                RunLogger.Event("battle_completed", Map(
+                    "completed_level", completedLevel,
+                    "next_logical_level", observation["next_logical_level"],
+                    "result_type", status["state"],
+                    "raw", status["raw"]
+                ))
+                if (status["state"] == "checkpoint") {
+                    CaptureRewardSnapshot(targetWindow, completedLevel, "checkpoint", "")
+                }
+                CaptureEnemyWaveSnapshot(completedLevel, "live_terminal", status["state"], targetWindow)
+                if (!IsFarming) {
+                    return
+                }
+                if (CheckIfDisconnected()) {
+                    HandleDisconnect()
+                    return
+                }
+                MacroEventManager.Broadcast("StatusTextUpdated", "Battle completed; starting level " . CurrentLevel . "...")
+                BeginNextTargetBattle(targetWindow, status)
+            } else if (action == "target_completed") {
+                MarkTargetCycleTiming("target_completed")
+                CurrentLevel := ShowdownTargetProgress.FinalLevel
+                MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+                ForceClaimReason := "target_battle_completed"
+                RunLogger.Event("target_battle_completed", Map(
+                    "completed_level", ShowdownTargetProgress.FinalLevel,
+                    "target_level", LevelToStop,
+                    "result_type", ShowdownTargetProgress.FinalResultType,
+                    "raw", ShowdownTargetProgress.FinalRaw
+                ))
+                CaptureRewardSnapshot(targetWindow, ShowdownTargetProgress.FinalLevel, "target_completed", "target_completed")
+                CaptureEnemyWaveSnapshot(ShowdownTargetProgress.FinalLevel, "live_terminal", ShowdownTargetProgress.FinalResultType, targetWindow)
+                if (!IsFarming) {
+                    return
+                }
+                MacroEventManager.Broadcast("StatusTextUpdated", "Target battle completed; claiming...")
+                ArmFreshTerminalClaim()
+                MACRO_STATE := "CLAIMING"
+                return
+            } else if (action == "defeated") {
+                TransitionTargetDefeatToClaim(targetWindow, "live_status")
+                return
+            }
+
+            if (ShowdownTargetProgress.BattleInProgress
+                && !ShowdownTargetProgress.ResultArmed
+                && ShowdownTargetProgress.BattleStartedAt > 0
+                && A_TickCount - ShowdownTargetProgress.BattleStartedAt > stallMs
+                && ShowdownTargetProgress.ShouldLogStall()) {
+                RunLogger.Event("target_progress_stall", Map(
+                    "active_level", ShowdownTargetProgress.ActiveBattleLevel,
+                    "battle_in_progress", ShowdownTargetProgress.BattleInProgress,
+                    "result_armed", ShowdownTargetProgress.ResultArmed,
+                    "last_status", ShowdownTargetProgress.LastStatus
+                ))
+            }
+        } catch Error as err {
+            if (err.Message == "GameReconnected") {
+                ClearEnemyTelemetryRun()
+                throw err
+            }
+            Sleep(500)
+        }
+
+        Sleep(20)
+    }
+}
+
 RunFarmLoop() {
-    global CurrentLevel, LevelToStop, IsFarming, MACRO_STATE, IsAutoStop, IsRiskAutoStop, ForceClaimReason, SpeedProfile, RiskAutoLowHpPending, RiskAutoLowHpPendingLevel
+    global CurrentLevel, LevelToStop, IsFarming, MACRO_STATE, IsAutoStop, IsRiskAutoStop, ForceClaimReason, SpeedProfile, RiskAutoLowHpPending, RiskAutoLowHpPendingLevel, IniFilePath
     RiskAutoLowHpPending := false
     RiskAutoLowHpPendingLevel := 0
     if (RunLogger.Enabled() && RunLogger.runId == "") {
-        RunLogger.StartRun(Map("target_level", LevelToStop, "auto_stop", IsAutoStop, "risk_auto", IsRiskAutoStop, "speed_profile", SpeedProfile, "resume", true))
+        presetContext := TeamPresetActiveRunContext(IniFilePath)
+        RunLogger.StartRun(Map(
+            "target_level", LevelToStop,
+            "auto_stop", IsAutoStop,
+            "risk_auto", IsRiskAutoStop,
+            "speed_profile", SpeedProfile,
+            "resume", true,
+            "preset_id", presetContext["preset_id"],
+            "preset_name", presetContext["preset_name"]
+        ))
     }
 
     ShowdownUIFailCount := 0 ; this tracks how many times the macro fails to detect showdown UI before leaving and going back into the game
@@ -991,6 +2062,11 @@ RunFarmLoop() {
     stallMs := timings["stall_ms"]
     isManualTarget := (!IsAutoStop && !IsRiskAutoStop)
     RunLogger.Event("farm_loop_start", Map("current_level", CurrentLevel, "target_level", LevelToStop, "auto_stop", IsAutoStop, "risk_auto", IsRiskAutoStop, "speed_profile", SpeedProfile))
+
+    if (isManualTarget) {
+        RunTargetLevelFarmLoop()
+        return
+    }
     
     Loop {
         if (!IsFarming)
@@ -999,6 +2075,11 @@ RunFarmLoop() {
         try {
             if (CheckIfDisconnected()) {
                 HandleDisconnect()
+            }
+            if (MaybeDismissBlockingPopups()) {
+                ShowdownUIFailCount := 0
+                lastProgressTick := A_TickCount
+                continue
             }
             targetWindow := "ahk_exe RobloxPlayerBeta.exe"
             WinGetClientPos(&cX, &cY, &cWidth, &cHeight, targetWindow)
@@ -1020,6 +2101,7 @@ RunFarmLoop() {
                     RunLogger.AbandonRun("load_cards_seen_in_farm_loop", Map("last_level", CurrentLevel, "last_reliable_level", lastReliableLevel))
                     CurrentLevel := 0
                     MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
+                    ClearFreshTerminalClaim()
                     MACRO_STATE := "LOADING_CARDS"
                     break
                 }
@@ -1047,6 +2129,7 @@ RunFarmLoop() {
                     TheSetup3() ; if it reaches 10 failed checks, leaves the game, joins back in, then go to showdown area
                     ShowdownUIFailCount := 0
 
+                    ClearFreshTerminalClaim()
                     MACRO_STATE := "PREPARATION"
                     break ; restart the entire macro cycle
                 }
@@ -1282,6 +2365,7 @@ RunFarmLoop() {
             }
         } catch Error as err {
             if (err.Message == "GameReconnected") {
+                ClearEnemyTelemetryRun()
                 throw err
             }
             Sleep(500)

@@ -2,9 +2,13 @@
 #SingleInstance Force
 
 ; === LIBRARIES AND DEPENDENCIES ===
+#include core\team_presets.ahk ; named card-selection action sequences
 #include core\config.ahk ; config handler to save macro settings
 #include core\logger.ahk ; run analytics and diagnostic event logger
+#include core\showdown_progress.ahk ; Target Level progress from confirmed battle results
 #include lib\OCR.ahk ; OCR library, shoutout Descolada on github
+#include core\game_ocr.ahk ; English-only wrapper for in-game OCR
+#include core\enemy_telemetry.ahk ; completed-wave enemy Max HP/ATK telemetry
 #include lib\Gdip_All.ahk
 #include lib\Gdip_ImageSearch.ahk
 #include assets\imagesearch\base64images.ahk ; ui image assets as base64 string
@@ -49,6 +53,7 @@ global CURRENT_ACTION := "Awaiting start..." ; this is just for tracking the mac
 
 global IsRecoveryMode := false
 global IsManualShutdown := false ; set when the user intentionally closes the macro
+global ReconnectInProgress := false
 global ForceClaimReason := ""
 global RiskAutoLowHpPending := false
 global RiskAutoLowHpPendingLevel := 0
@@ -157,6 +162,7 @@ StatusSleep(timeMs, statusText) {
         if (CheckIfDisconnected()) {
             HandleDisconnect()
         }
+        MaybeDismissBlockingPopups()
         
         timeLeft := Round((endTime - A_TickCount) / 1000, 1)
         TextStatus.Text := statusText . " (" . timeLeft . "s)"
@@ -178,6 +184,7 @@ MacroSleep(timeMs, stepMs := 100) {
         if (CheckIfDisconnected()) {
             HandleDisconnect()
         }
+        MaybeDismissBlockingPopups()
 
         Sleep(Min(stepMs, endTime - A_TickCount))
     }
@@ -287,17 +294,65 @@ PerformMacroState() {
                     CurrentLevel := 0
                     MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
                     MacroEventManager.Broadcast("StatusTextUpdated", "Loading cards...")
-                    RunLogger.StartRun(Map("target_level", LevelToStop, "auto_stop", IsAutoStop, "risk_auto", IsRiskAutoStop, "stop_mode", StopMode, "speed_profile", SpeedProfile))
                     RunLogger.Event("load_cards_begin", Map("target_level", LevelToStop, "auto_stop", IsAutoStop, "risk_auto", IsRiskAutoStop))
-                    LoadCards()
+                    BeginTargetCycleTiming()
+                    loadCardsResult := LoadCards()
+                    if (!TeamPresetCanEnterBattle(loadCardsResult)) {
+                        RunLogger.AbandonRun("card_selection_failed", Map("reason", loadCardsResult["error"]))
+                        MacroEventManager.Broadcast("StatusTextUpdated", loadCardsResult["error"])
+                        IsFarming := false
+                        MACRO_STATE := "IDLE"
+                        MacroEventManager.Broadcast("FarmingStopped")
+                        continue
+                    }
+                    RunLogger.StartRun(Map(
+                        "target_level", LevelToStop,
+                        "auto_stop", IsAutoStop,
+                        "risk_auto", IsRiskAutoStop,
+                        "stop_mode", StopMode,
+                        "speed_profile", SpeedProfile,
+                        "preset_id", loadCardsResult.Get("preset_id", ""),
+                        "preset_name", loadCardsResult.Get("preset_name", "")
+                    ))
                     if (!EnterShowdownBattle()) {
+                        if (!IsFarming) {
+                            MACRO_STATE := "IDLE"
+                            continue
+                        }
                         RunLogger.AbandonRun("load_cards_battle_click_failed")
                         MacroEventManager.Broadcast("StatusTextUpdated", "Could not start showdown; retrying setup...")
                         MACRO_STATE := "PREPARATION"
                         continue
                     }
-                    UseSelectedBattleItems()
-                    StartShowdownFight()
+                    itemSetupResult := UseSelectedBattleItems()
+                    firstBattleStarted := false
+                    firstBattleStartError := ""
+                    try {
+                        firstBattleStarted := StartShowdownFight(itemSetupResult)
+                    } catch Error as startErr {
+                        if (startErr.Message == "GameReconnected") {
+                            throw startErr
+                        }
+                        firstBattleStartError := startErr.Message
+                    }
+                    if (!firstBattleStarted) {
+                        if (!IsFarming) {
+                            MACRO_STATE := "IDLE"
+                            continue
+                        }
+                        showdownReady := CheckShowdownUI()
+                        failureReason := firstBattleStartError != ""
+                            ? "click_error"
+                            : (showdownReady ? "start_rejected" : "showdown_ui_missing")
+                        RunLogger.Event("first_battle_start_failed", Map(
+                            "reason", failureReason,
+                            "showdown_ui", showdownReady,
+                            "error", firstBattleStartError
+                        ))
+                        MacroEventManager.Broadcast("StatusTextUpdated", "First battle did not start; recovering safely...")
+                        MACRO_STATE := "PREPARATION"
+                        continue
+                    }
                     MACRO_STATE := "FARM_LOOP"
                 
                 case "FARM_LOOP":

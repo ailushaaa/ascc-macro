@@ -9,6 +9,10 @@ from pathlib import Path
 
 MILESTONES = [5, 10, 25, 50, 100, 150, 200]
 BANDS = list(zip(MILESTONES, MILESTONES[1:]))
+CLAIM_SUCCESS_REASONS = {
+    "claimed_load_cards_detected",
+    "claimed_repeat_on",
+}
 UNITS = {
     "": 1.0,
     "k": 1e3,
@@ -142,14 +146,51 @@ def parse_reward(raw):
             quality_tokens[quality_match.group(1).upper()] += amount
 
     potions = {name: amount for name, amount in items.items() if classify_item(name) == "potion"}
+    cash_qd = money_to_qd(text)
+    partial_suspect = cash_qd is None or grade_tokens is None
     return {
-        "cash_qd": money_to_qd(text),
+        "cash_qd": cash_qd,
         "grade_tokens": grade_tokens,
         "quality_tokens": dict(quality_tokens),
         "potions": potions,
         "items": items,
         "raw": raw or "",
+        "cash_qd_recognized": cash_qd is not None,
+        "cash_qd_reliable": cash_qd is not None,
+        "cash_qd_regression": False,
+        "grade_tokens_recognized": grade_tokens is not None,
+        "grade_tokens_reliable": grade_tokens is not None,
+        "grade_tokens_regression": False,
+        "items_recognized": bool(items),
+        "items_reliable": bool(items),
+        "items_regression": False,
+        "item_regressions": {},
+        "parse_suspect": partial_suspect,
+        "ocr_suspect": partial_suspect,
     }
+
+
+def reward_state_for_phase(phase, claim_source=""):
+    phase = str(phase or "").lower()
+    claim_source = str(claim_source or "").lower()
+    if "checkpoint" in phase:
+        return "banked"
+    if "defeat" in phase or claim_source == "defeated":
+        return "at_risk"
+    if "pre_claim" in phase or "target_completed" in phase:
+        return "at_risk"
+    return "unknown"
+
+
+def snapshot_preference(snapshot):
+    """Choose one per-level snapshot only for legacy milestone/band reports.
+
+    Run totals and rewards.csv use the full ordered snapshot sequence instead.
+    """
+    reward = snapshot["reward"]
+    clean_score = 100 if not reward.get("ocr_suspect") else 0
+    state_score = {"banked": 30, "unknown": 20, "at_risk": 10}.get(snapshot.get("reward_state"), 0)
+    return clean_score + state_score
 
 
 def parse_stat_values(raw):
@@ -174,6 +215,15 @@ def load_events(path):
                 yield {"event": "json_error", "line_no": line_no, "error": str(exc), "raw": line[:200]}
 
 
+def parse_claim_verified(value):
+    text = str(value).strip().lower()
+    if value is True or value == 1 or text in ("1", "true", "yes"):
+        return True
+    if value is False or value == 0 or text in ("0", "false", "no"):
+        return False
+    return None
+
+
 def empty_run(run_id):
     return {
         "run_id": run_id,
@@ -186,12 +236,18 @@ def empty_run(run_id):
         "levels": {},
         "milestones": {},
         "snapshots": {},
+        "snapshot_events": [],
         "events": Counter(),
         "last_event": None,
         "claim_reason": None,
         "stop_mode": None,
         "speed_profile": None,
         "risk_auto": None,
+        "preset_id": None,
+        "preset_name": None,
+        "claim_source": None,
+        "claim_verified": None,
+        "defeated": False,
         "items_used": Counter(),
         "item_failures": Counter(),
         "risk_snapshots": 0,
@@ -217,16 +273,25 @@ def parse_runs(path):
         run["events"][name] += 1
         run["last_event"] = event
 
+        event_claim_source = str(event.get("claim_source") or "").lower()
+        if event_claim_source:
+            run["claim_source"] = event_claim_source
+        if name == "battle_defeated" or event_claim_source == "defeated":
+            run["defeated"] = True
+
         if name == "run_start":
             run["started"] = event.get("ts")
             run["target"] = event.get("target_level")
             run["stop_mode"] = event.get("stop_mode")
             run["speed_profile"] = event.get("speed_profile")
             run["risk_auto"] = event.get("risk_auto")
+            run["preset_id"] = event.get("preset_id")
+            run["preset_name"] = event.get("preset_name")
         elif name == "run_end":
             run["ended"] = event.get("ts")
             run["end_reason"] = event.get("reason")
             run["duration_ms"] = event.get("duration_ms", event.get("elapsed_ms"))
+            run["claim_verified"] = parse_claim_verified(event.get("claim_verified"))
             run["broken"] = str(run["end_reason"] or "").startswith("abandoned")
         elif name == "claim_reason":
             run["claim_reason"] = event.get("reason")
@@ -248,9 +313,14 @@ def parse_runs(path):
 
         if name == "training_snapshot" and isinstance(level, int):
             reward = parse_reward(event.get("reward_raw", ""))
-            run["snapshots"][level] = {
+            snapshot = {
+                "level": level,
                 "elapsed_ms": event.get("elapsed_ms"),
+                "sequence": len(run["snapshot_events"]),
                 "phase": event.get("phase"),
+                "claim_source": event.get("claim_source", ""),
+                "snapshot_kind": event.get("snapshot_kind", "legacy_full"),
+                "reward_state": reward_state_for_phase(event.get("phase"), event.get("claim_source")),
                 "reward": reward,
                 "battle_raw": event.get("battle_raw", ""),
                 "team_raw": event.get("team_raw", ""),
@@ -263,10 +333,15 @@ def parse_runs(path):
                 "team_stats": parse_stat_values(event.get("team_raw", "")),
                 "enemy_stats": parse_stat_values(event.get("enemy_raw", "")),
             }
+            run["snapshot_events"].append(snapshot)
+            existing = run["snapshots"].get(level)
+            if existing is None or snapshot_preference(snapshot) >= snapshot_preference(existing):
+                run["snapshots"][level] = snapshot
 
     for run in runs.values():
         if run["run_id"] == "_no_run":
             continue
+        validate_snapshot_metrics(run)
         if not run["ended"]:
             run["broken"] = True
             run["end_reason"] = run["end_reason"] or "open_or_missing_run_end"
@@ -287,32 +362,11 @@ def reward_at(run, level):
 
 
 def suspicious_reward_levels(run):
-    suspect = set()
-    previous_level = None
-    previous_reward = None
-    keys = ["cash_qd", "grade_tokens"]
-
-    for level in MILESTONES:
-        reward = reward_at(run, level)
-        if not reward:
-            continue
-        if previous_reward:
-            for key in keys:
-                current_value = reward.get(key)
-                previous_value = previous_reward.get(key)
-                if current_value is not None and previous_value is not None and current_value < previous_value:
-                    suspect.add(previous_level)
-                    suspect.add(level)
-            all_items = set(previous_reward.get("items", {})) | set(reward.get("items", {}))
-            for item in all_items:
-                old = previous_reward.get("items", {}).get(item)
-                new = reward.get("items", {}).get(item)
-                if old is not None and new is not None and new < old:
-                    suspect.add(previous_level)
-                    suspect.add(level)
-        previous_level = level
-        previous_reward = reward
-    return suspect
+    return {
+        level
+        for level, snapshot in run["snapshots"].items()
+        if snapshot["reward"].get("ocr_suspect")
+    }
 
 
 def delta_value(left, right, key):
@@ -339,6 +393,214 @@ def delta_items(left, right):
     return result
 
 
+def ordered_snapshot_events(run):
+    def sort_key(snapshot):
+        elapsed = snapshot.get("elapsed_ms")
+        return (elapsed if isinstance(elapsed, int) else float("inf"), snapshot.get("sequence", 0))
+
+    return sorted(run["snapshot_events"], key=sort_key)
+
+
+def validate_snapshot_metrics(run):
+    """Annotate per-metric OCR reliability without discarding raw snapshots."""
+    scalar_metrics = ("cash_qd", "grade_tokens")
+    state_last = defaultdict(dict)
+    global_last = {}
+    state_items = defaultdict(dict)
+    global_items = {}
+
+    for snapshot in ordered_snapshot_events(run):
+        reward = snapshot["reward"]
+        state = snapshot.get("reward_state", "unknown")
+        any_regression = False
+
+        for metric in scalar_metrics:
+            value = reward.get(metric)
+            recognized = value is not None
+            previous_values = [state_last[state].get(metric), global_last.get(metric)]
+            regression = recognized and any(previous is not None and value < previous for previous in previous_values)
+            reliable = recognized and not regression
+            reward[f"{metric}_recognized"] = recognized
+            reward[f"{metric}_regression"] = regression
+            reward[f"{metric}_reliable"] = reliable
+            any_regression = any_regression or regression
+            if reliable:
+                state_last[state][metric] = value
+                global_last[metric] = value
+
+        item_regressions = {}
+        for item, amount in reward.get("items", {}).items():
+            previous_values = [state_items[state].get(item), global_items.get(item)]
+            regression = any(previous is not None and amount < previous for previous in previous_values)
+            if regression:
+                item_regressions[item] = True
+                any_regression = True
+            else:
+                state_items[state][item] = amount
+                global_items[item] = amount
+
+        reward["item_regressions"] = item_regressions
+        reward["items_regression"] = bool(item_regressions)
+        reward["items_reliable"] = bool(reward.get("items")) and not item_regressions
+        reward["ocr_suspect"] = bool(reward.get("parse_suspect") or any_regression)
+
+    preferred = {}
+    for snapshot in ordered_snapshot_events(run):
+        level = snapshot["level"]
+        existing = preferred.get(level)
+        if existing is None or snapshot_preference(snapshot) >= snapshot_preference(existing):
+            preferred[level] = snapshot
+    run["snapshots"] = preferred
+
+
+def latest_reliable_metric(snapshots, reward_state, metric):
+    for snapshot in reversed(snapshots):
+        if snapshot.get("reward_state") != reward_state:
+            continue
+        reward = snapshot["reward"]
+        if reward.get(f"{metric}_reliable", False):
+            return reward.get(metric)
+    return None
+
+
+def state_metric_values(snapshots, reward_state):
+    return {
+        "cash_qd": latest_reliable_metric(snapshots, reward_state, "cash_qd"),
+        "grade_tokens": latest_reliable_metric(snapshots, reward_state, "grade_tokens"),
+    }
+
+
+def state_item_values(snapshots, reward_state):
+    values = {}
+    for snapshot in snapshots:
+        if snapshot.get("reward_state") != reward_state:
+            continue
+        reward = snapshot["reward"]
+        regressions = reward.get("item_regressions", {})
+        for item, amount in reward.get("items", {}).items():
+            if not regressions.get(item):
+                values[item] = amount
+    return values
+
+
+def choose_metric_values(primary, fallback=None):
+    fallback = fallback or {}
+    return {
+        metric: primary.get(metric) if primary.get(metric) is not None else fallback.get(metric)
+        for metric in ("cash_qd", "grade_tokens")
+    }
+
+
+def choose_item_values(primary, fallback=None):
+    values = dict(fallback or {})
+    values.update(primary or {})
+    return values
+
+
+def reliable_lost_items(at_risk, banked):
+    lost = {}
+    for item in sorted(set(at_risk) & set(banked)):
+        delta = at_risk[item] - banked[item]
+        if delta > 0:
+            lost[item] = delta
+    return lost
+
+
+def reliable_lost_value(at_risk, banked, metric):
+    at_risk_value = at_risk.get(metric)
+    banked_value = banked.get(metric)
+    if at_risk_value is None or banked_value is None or at_risk_value < banked_value:
+        return None
+    return at_risk_value - banked_value
+
+
+def claim_outcome(run):
+    reason = str(run.get("end_reason") or "")
+    if reason in CLAIM_SUCCESS_REASONS:
+        return "claim_success"
+    if reason == "claimed_repeat_off":
+        return "claim_success" if run.get("claim_verified") is True else "claim_unknown"
+    claim_flow_seen = bool(
+        run.get("defeated")
+        or run.get("claim_source")
+        or run.get("events", {}).get("claim_start", 0)
+        or "claim" in reason
+    )
+    if reason.startswith("abandoned_") and claim_flow_seen:
+        return "claim_failed"
+    return "claim_unknown"
+
+
+def select_run_rewards(run):
+    """Resolve received versus merely observed cumulative rewards.
+
+    Actual values require an explicit successful Claim run_end. A defeated run
+    then receives reliable banked values; a normal target/risk Claim receives
+    reliable pre-claim values. Failed or unknown Claim outcomes retain
+    claimable/potential observations but have no actual values.
+    """
+    snapshots = ordered_snapshot_events(run)
+    banked = state_metric_values(snapshots, "banked")
+    at_risk = state_metric_values(snapshots, "at_risk")
+    legacy = state_metric_values(snapshots, "unknown")
+    banked_items = state_item_values(snapshots, "banked")
+    at_risk_items = state_item_values(snapshots, "at_risk")
+    legacy_items = state_item_values(snapshots, "unknown")
+    defeated = bool(run.get("defeated") or str(run.get("claim_source") or "").lower() == "defeated")
+    outcome = claim_outcome(run)
+
+    if defeated:
+        claimable = banked
+        claimable_items = banked_items
+    else:
+        claimable = choose_metric_values(at_risk, choose_metric_values(banked, legacy))
+        claimable_items = choose_item_values(at_risk_items, choose_item_values(banked_items, legacy_items))
+
+    if outcome != "claim_success":
+        actual = {"cash_qd": None, "grade_tokens": None}
+        actual_items = None
+        actual_basis = "unknown"
+    elif defeated:
+        actual = banked
+        actual_items = banked_items
+        actual_basis = "banked" if any(value is not None for value in banked.values()) else "unknown"
+    elif any(value is not None for value in at_risk.values()) or at_risk_items:
+        actual = choose_metric_values(at_risk, choose_metric_values(banked, legacy))
+        actual_items = choose_item_values(at_risk_items, choose_item_values(banked_items, legacy_items))
+        actual_basis = "claimed_at_risk"
+    elif any(value is not None for value in banked.values()) or banked_items:
+        actual = banked
+        actual_items = banked_items
+        actual_basis = "banked"
+    else:
+        actual = legacy
+        actual_items = legacy_items
+        actual_basis = "legacy" if any(value is not None for value in legacy.values()) or legacy_items else "unknown"
+
+    potential = choose_metric_values(at_risk, claimable)
+    potential_items = choose_item_values(at_risk_items, actual_items or claimable_items)
+    lost_cash = reliable_lost_value(at_risk, banked, "cash_qd") if defeated else None
+    lost_tokens = reliable_lost_value(at_risk, banked, "grade_tokens") if defeated else None
+    lost_items = reliable_lost_items(at_risk_items, banked_items) if defeated else {}
+    return {
+        "claim_status": outcome,
+        "actual": actual,
+        "actual_items": actual_items,
+        "claimable": claimable,
+        "claimable_items": claimable_items,
+        "banked": banked,
+        "banked_items": banked_items,
+        "at_risk": at_risk,
+        "at_risk_items": at_risk_items,
+        "potential": potential,
+        "potential_items": potential_items,
+        "lost_cash_qd": lost_cash,
+        "lost_grade_tokens": lost_tokens,
+        "lost_items": lost_items,
+        "actual_basis": actual_basis,
+    }
+
+
 def build_rows(runs):
     run_rows = []
     milestone_rows = []
@@ -351,13 +613,18 @@ def build_rows(runs):
 
     for run in sorted([r for r in runs.values() if r["run_id"] != "_no_run"], key=lambda r: r["run_id"]):
         suspect_levels = suspicious_reward_levels(run)
-        final_reward = None
-        for level in MILESTONES:
-            if level in run["snapshots"] and level not in suspect_levels:
-                final_reward = run["snapshots"][level]["reward"]
-
-        final_cash = final_reward.get("cash_qd") if final_reward else None
-        final_tokens = final_reward.get("grade_tokens") if final_reward else None
+        selected_rewards = select_run_rewards(run)
+        actual_cash = selected_rewards["actual"].get("cash_qd")
+        actual_tokens = selected_rewards["actual"].get("grade_tokens")
+        banked_cash = selected_rewards["banked"].get("cash_qd")
+        banked_tokens = selected_rewards["banked"].get("grade_tokens")
+        at_risk_cash = selected_rewards["at_risk"].get("cash_qd")
+        at_risk_tokens = selected_rewards["at_risk"].get("grade_tokens")
+        potential_cash = selected_rewards["potential"].get("cash_qd")
+        potential_tokens = selected_rewards["potential"].get("grade_tokens")
+        claimable_cash = selected_rewards["claimable"].get("cash_qd")
+        claimable_tokens = selected_rewards["claimable"].get("grade_tokens")
+        actual_items = selected_rewards["actual_items"]
         duration_ms = run["duration_ms"]
 
         run_rows.append({
@@ -370,19 +637,61 @@ def build_rows(runs):
             "stop_mode": run["stop_mode"],
             "speed_profile": run["speed_profile"],
             "risk_auto": run["risk_auto"],
+            "preset_id": run["preset_id"],
+            "preset_name": run["preset_name"],
+            "claim_source": run["claim_source"] or "",
+            "claim_verified": "" if run["claim_verified"] is None else int(run["claim_verified"]),
+            "claim_status": selected_rewards["claim_status"],
+            "claim_success": int(selected_rewards["claim_status"] == "claim_success"),
+            "claim_failed": int(selected_rewards["claim_status"] == "claim_failed"),
+            "claim_unknown": int(selected_rewards["claim_status"] == "claim_unknown"),
+            "reward_actual_basis": selected_rewards["actual_basis"],
             "broken": int(bool(run["broken"])),
             "max_level": run["max_level"],
             "duration_sec": round(duration_ms / 1000, 3) if isinstance(duration_ms, int) else "",
-            "cash_qd": round(final_cash, 6) if final_cash is not None else "",
-            "grade_tokens": final_tokens if final_tokens is not None else "",
-            "cash_qd_per_min": round(rate(final_cash, duration_ms), 6) if final_cash is not None and duration_ms else "",
-            "grade_tokens_per_min": round(rate(final_tokens, duration_ms), 6) if final_tokens is not None and duration_ms else "",
+            "cash_qd_actual": round(actual_cash, 6) if actual_cash is not None else "",
+            "grade_tokens_actual": actual_tokens if actual_tokens is not None else "",
+            "cash_qd_claimable": round(claimable_cash, 6) if claimable_cash is not None else "",
+            "grade_tokens_claimable": claimable_tokens if claimable_tokens is not None else "",
+            "cash_qd_banked": round(banked_cash, 6) if banked_cash is not None else "",
+            "grade_tokens_banked": banked_tokens if banked_tokens is not None else "",
+            "cash_qd_at_risk": round(at_risk_cash, 6) if at_risk_cash is not None else "",
+            "grade_tokens_at_risk": at_risk_tokens if at_risk_tokens is not None else "",
+            "cash_qd_potential": round(potential_cash, 6) if potential_cash is not None else "",
+            "grade_tokens_potential": potential_tokens if potential_tokens is not None else "",
+            "cash_qd_lost": round(selected_rewards["lost_cash_qd"], 6) if selected_rewards["lost_cash_qd"] is not None else "",
+            "grade_tokens_lost": selected_rewards["lost_grade_tokens"] if selected_rewards["lost_grade_tokens"] is not None else "",
+            "items_actual_json": "" if actual_items is None else json.dumps(actual_items, ensure_ascii=False),
+            "items_claimable_json": json.dumps(selected_rewards["claimable_items"], ensure_ascii=False),
+            "items_banked_json": json.dumps(selected_rewards["banked_items"], ensure_ascii=False),
+            "items_at_risk_json": json.dumps(selected_rewards["at_risk_items"], ensure_ascii=False),
+            "items_potential_json": json.dumps(selected_rewards["potential_items"], ensure_ascii=False),
+            "items_lost_json": json.dumps(selected_rewards["lost_items"], ensure_ascii=False),
+            "cash_qd": round(actual_cash, 6) if actual_cash is not None else "",
+            "grade_tokens": actual_tokens if actual_tokens is not None else "",
+            "cash_qd_per_min": round(rate(actual_cash, duration_ms), 6) if actual_cash is not None and duration_ms else "",
+            "grade_tokens_per_min": round(rate(actual_tokens, duration_ms), 6) if actual_tokens is not None and duration_ms else "",
             "items_used_json": json.dumps(dict(run["items_used"]), ensure_ascii=False),
             "item_failures_json": json.dumps(dict(run["item_failures"]), ensure_ascii=False),
             "risk_snapshots": run["risk_snapshots"],
             "event_counts": json.dumps(dict(run["events"]), ensure_ascii=False),
             "last_event": (run["last_event"] or {}).get("event"),
         })
+
+        if actual_items is not None:
+            for item, amount in sorted(actual_items.items()):
+                item_delta_rows.append({
+                    "run_id": run["run_id"],
+                    "target": run["target"],
+                    "band": "actual_received",
+                    "item": item,
+                    "category": classify_item(item),
+                    "amount_delta": amount,
+                    "amount_per_min": round(rate(amount, duration_ms), 6) if duration_ms else "",
+                    "ocr_suspect": 0,
+                    "reward_state": "actual",
+                    "claim_status": selected_rewards["claim_status"],
+                })
 
         for item, amount in sorted(run["items_used"].items()):
             item_usage_rows.append({
@@ -423,19 +732,40 @@ def build_rows(runs):
                 "enemy_raw": event.get("enemy_raw", ""),
             })
 
-        for level, snapshot in sorted(run["snapshots"].items()):
+        for snapshot in ordered_snapshot_events(run):
+            level = snapshot["level"]
             reward = snapshot["reward"]
             snapshot_rows.append({
                 "run_id": run["run_id"],
                 "target": run["target"],
                 "level": level,
+                "sequence": snapshot.get("sequence", 0),
+                "elapsed_ms": snapshot.get("elapsed_ms") if isinstance(snapshot.get("elapsed_ms"), int) else "",
                 "elapsed_sec": round((snapshot.get("elapsed_ms") or 0) / 1000, 3),
                 "phase": snapshot.get("phase"),
+                "claim_source": snapshot.get("claim_source", ""),
+                "run_claim_status": selected_rewards["claim_status"],
+                "snapshot_kind": snapshot.get("snapshot_kind", "legacy_full"),
+                "reward_state": snapshot.get("reward_state", "unknown"),
+                "ocr_suspect": int(bool(reward.get("ocr_suspect"))),
+                "cash_qd_recognized": int(bool(reward.get("cash_qd_recognized"))),
+                "cash_qd_reliable": int(bool(reward.get("cash_qd_reliable"))),
+                "cash_qd_regression": int(bool(reward.get("cash_qd_regression"))),
+                "grade_tokens_recognized": int(bool(reward.get("grade_tokens_recognized"))),
+                "grade_tokens_reliable": int(bool(reward.get("grade_tokens_reliable"))),
+                "grade_tokens_regression": int(bool(reward.get("grade_tokens_regression"))),
+                "items_recognized": int(bool(reward.get("items_recognized"))),
+                "items_reliable": int(bool(reward.get("items_reliable"))),
+                "items_regression": int(bool(reward.get("items_regression"))),
+                "item_regressions_json": json.dumps(reward.get("item_regressions", {}), ensure_ascii=False),
                 "next_button": snapshot.get("next_button"),
                 "boss_button": snapshot.get("boss_button"),
                 "victory": snapshot.get("victory"),
                 "cash_qd": round(reward.get("cash_qd"), 6) if reward.get("cash_qd") is not None else "",
                 "grade_tokens": reward.get("grade_tokens") if reward.get("grade_tokens") is not None else "",
+                "quality_tokens_json": json.dumps(reward.get("quality_tokens", {}), ensure_ascii=False),
+                "potions_json": json.dumps(reward.get("potions", {}), ensure_ascii=False),
+                "items_json": json.dumps(reward.get("items", {}), ensure_ascii=False),
                 "team_stats_json": json.dumps(snapshot.get("team_stats", []), ensure_ascii=False),
                 "enemy_stats_json": json.dumps(snapshot.get("enemy_stats", []), ensure_ascii=False),
                 "battle_raw": snapshot.get("battle_raw", ""),
@@ -448,8 +778,8 @@ def build_rows(runs):
         previous_level = None
         previous_elapsed = None
         previous_reward = None
-        for level in MILESTONES:
-            elapsed = run["milestones"].get(level)
+        for level in sorted(run["snapshots"]):
+            elapsed = run["milestones"].get(level, run["snapshots"][level].get("elapsed_ms"))
             reward = reward_at(run, level)
             if reward:
                 suspect = int(level in suspect_levels)
@@ -463,7 +793,7 @@ def build_rows(runs):
                     "quality_tokens_json": json.dumps(reward.get("quality_tokens", {}), ensure_ascii=False),
                     "potions_json": json.dumps(reward.get("potions", {}), ensure_ascii=False),
                     "items_json": json.dumps(reward.get("items", {}), ensure_ascii=False),
-                    "ocr_suspect": suspect,
+                    "ocr_suspect": int(bool(suspect or reward.get("ocr_suspect"))),
                     "raw": reward.get("raw", ""),
                 })
                 for item, amount in sorted(reward.get("items", {}).items()):
@@ -474,6 +804,7 @@ def build_rows(runs):
                         "item": item,
                         "category": classify_item(item),
                         "amount": amount,
+                        "reward_state": run["snapshots"][level].get("reward_state", "unknown"),
                         "ocr_suspect": suspect,
                     })
 
@@ -493,6 +824,7 @@ def build_rows(runs):
                 band_rows.append({
                     "run_id": run["run_id"],
                     "target": run["target"],
+                    "claim_status": selected_rewards["claim_status"],
                     "band": band_name,
                     "from_level": previous_level,
                     "to_level": level,
@@ -504,18 +836,6 @@ def build_rows(runs):
                     "items_delta_json": json.dumps(items_delta, ensure_ascii=False),
                     "ocr_suspect": suspect,
                 })
-                for item, amount in sorted(items_delta.items()):
-                    item_delta_rows.append({
-                        "run_id": run["run_id"],
-                        "target": run["target"],
-                        "band": band_name,
-                        "item": item,
-                        "category": classify_item(item),
-                        "amount_delta": amount,
-                        "amount_per_min": round(rate(amount, band_ms), 6) if amount is not None else "",
-                        "ocr_suspect": suspect,
-                    })
-
             if elapsed is not None:
                 previous_level = level
                 previous_elapsed = elapsed
@@ -536,7 +856,7 @@ def aggregate_target(run_rows, band_rows, min_samples):
         by_target[row["target"]].append(row)
 
     for target, rows in sorted(by_target.items(), key=lambda kv: (kv[0] in ("", None), kv[0] or 0)):
-        completed = [r for r in rows if not r["broken"]]
+        completed = [r for r in rows if not r["broken"] and r.get("claim_status") == "claim_success"]
         durations = [safe_float(r["duration_sec"]) for r in completed]
         cash_rates = [safe_float(r["cash_qd_per_min"]) for r in completed]
         token_rates = [safe_float(r["grade_tokens_per_min"]) for r in completed]
@@ -560,7 +880,7 @@ def aggregate_target(run_rows, band_rows, min_samples):
         by_target_band[(row["target"], row["band"])].append(row)
 
     for (target, band), rows in sorted(by_target_band.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1])):
-        clean = [r for r in rows if not r["ocr_suspect"]]
+        clean = [r for r in rows if not r["ocr_suspect"] and r.get("claim_status") == "claim_success"]
         durations = [safe_float(r["duration_sec"]) for r in clean]
         cash_rates = [safe_float(r["cash_qd_per_min"]) for r in clean]
         token_rates = [safe_float(r["grade_tokens_per_min"]) for r in clean]
@@ -644,8 +964,8 @@ def write_csv(path, rows):
 
 
 def write_report_md(path, source_log, event_counts, run_rows, summary_rows, recs, item_summary_rows):
-    completed = [r for r in run_rows if not r["broken"]]
-    broken = [r for r in run_rows if r["broken"]]
+    completed = [r for r in run_rows if not r["broken"] and r.get("claim_status") == "claim_success"]
+    broken = [r for r in run_rows if r not in completed]
     lines = [
         "# ASCC Showdown Analytics Report",
         "",
@@ -676,16 +996,21 @@ def write_report_md(path, source_log, event_counts, run_rows, summary_rows, recs
     lines += [
         "",
         "## Data Quality Notes",
-        "- `ocr_suspect=1` means cumulative rewards decreased or item counts decreased between milestones; those rows are excluded from clean averages.",
-        "- Exact item names depend on OCR quality. Raw text is retained in `battle_snapshots.csv` and `milestones.csv` for manual review.",
+        "- `cash_qd`/`grade_tokens` and their per-minute rates are actual received rewards. Rankings never use at-risk values.",
+        "- `claimed_load_cards_detected` and `claimed_repeat_on` confirm success directly; `claimed_repeat_off` additionally requires `claim_verified=1`. Failed/unknown outcomes retain claimable values but actual remains unknown.",
+        "- Cash and Grade Tokens are selected independently. Confirmed target/risk Claims promote reliable pre-claim values; confirmed defeat Claims use reliable banked values.",
+        "- `loot_deltas.csv` and `loot_summary.csv` contain only actual items from confirmed Claims. Banked, at-risk, potential, and lost item counts remain separate in `runs.csv` and `rewards.csv` context.",
+        "- `*_potential` is the latest clean at-risk value (or actual when none exists); `*_lost` is at-risk minus banked for defeated runs when both values are known.",
+        "- `ocr_suspect=1` means reward OCR was partial/unrecognized or a cumulative metric regressed. Per-metric `*_reliable` flags show which recognized values remain usable.",
+        "- Exact item names depend on OCR quality. Raw text is retained in `rewards.csv`, `battle_snapshots.csv`, and `milestones.csv` for manual review.",
         "- Enemy/team HP and ATK are stored as raw OCR plus best-effort parsed JSON; reliable auto-stop modeling still needs more clean death/stall examples.",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def print_console(path, event_counts, run_rows, summary_rows, recs, out_dir):
-    completed = [r for r in run_rows if not r["broken"]]
-    broken = [r for r in run_rows if r["broken"]]
+    completed = [r for r in run_rows if not r["broken"] and r.get("claim_status") == "claim_success"]
+    broken = [r for r in run_rows if r not in completed]
     print(f"Log: {path}")
     print(f"Events: {sum(event_counts.values())}")
     print(f"Runs: completed={len(completed)}, broken/open={len(broken)}")
@@ -736,6 +1061,7 @@ def main():
     write_csv(out_dir / "item_usage.csv", item_usage_rows)
     write_csv(out_dir / "risk_snapshots.csv", risk_rows)
     write_csv(out_dir / "battle_snapshots.csv", snapshot_rows)
+    write_csv(out_dir / "rewards.csv", snapshot_rows)
     write_csv(out_dir / "target_summary.csv", summary_rows)
 
     summary_json = {

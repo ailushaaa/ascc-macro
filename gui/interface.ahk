@@ -5,6 +5,7 @@ global LevelToStop, IsFarming, MACRO_STATE
 CreateGUI() {
     global LevelToStop, IsFarming, MACRO_STATE, StartButton, StopButton
     savedConfig := LoadMacroConfig() ; for config
+    InitializeTeamPresets()
 
     myGui := Gui("-MaximizeBox", "ASCC Showdown Farm")
     myGui.SetFont("s12", "Segoe UI") 
@@ -90,14 +91,26 @@ CreateGUI() {
     ddlMonitor := MyGui.Add("DropDownList", "x+m w350 Choose" TargetMonitor, monitorList)
     ddlMonitor.OnEvent("Change", UpdateTargetMonitor)
 
-    btnCustomize := MyGui.Add("Button", "xm w200", "Customize Card Loading")
-    btnCustomize.OnEvent("Click", CustomizeCardLoading)
+    teamPresetBox := MyGui.Add("GroupBox", "xm y+18 w645 h105", "Team Preset")
+    teamPresetBox.GetPos(&teamBoxX, &teamBoxY, &teamBoxWidth, &teamBoxHeight)
+    global TeamPresetDropdown := MyGui.Add("DropDownList", "xp+15 yp+30 w245")
+    TeamPresetDropdown.OnEvent("Change", TeamPresetSelected)
+    global TeamPresetNewButton := MyGui.Add("Button", "x+8 yp-1 w70", "New")
+    TeamPresetNewButton.OnEvent("Click", NewTeamPresetClicked)
+    global TeamPresetReRecordButton := MyGui.Add("Button", "x+8 yp w100", "Re-record")
+    TeamPresetReRecordButton.OnEvent("Click", ReRecordTeamPresetClicked)
+    global TeamPresetDeleteButton := MyGui.Add("Button", "x+8 yp w75", "Delete")
+    TeamPresetDeleteButton.OnEvent("Click", DeleteTeamPresetClicked)
+    RefreshTeamPresetControls()
 
-    btnAnalyzeLogs := MyGui.Add("Button", "x+m w130", "Analyze Logs")
+    analyzeY := teamBoxY + teamBoxHeight + 12
+    btnAnalyzeLogs := MyGui.Add("Button", "x" teamBoxX " y" analyzeY " w130", "Analyze Logs")
     btnAnalyzeLogs.OnEvent("Click", AnalyzeLogsClicked)
+    btnAnalyzeLogs.GetPos(&analyzeX, &actualAnalyzeY, &analyzeWidth, &analyzeHeight)
 
     ; === BOTTOM ===
-    global TextStatus := myGui.Add("Text", "xm y+40 w645 r2", "Status: Idle")
+    statusY := actualAnalyzeY + analyzeHeight + 14
+    global TextStatus := myGui.Add("Text", "x" teamBoxX " y" statusY " w645 r2", "Status: Idle")
 
     ; === GUI EVENTS ===
     StartButton.OnEvent("Click", StartButtonClicked)
@@ -158,7 +171,19 @@ ToggleLevelMode(ctrl, *) {
 StartButtonClicked(*) {
     global LevelToStop, IsFarming, MACRO_STATE, EditLevelToStopTextbox, CheckboxRepeat, DropLevelMode, DropLogMode, DropSpeedProfile, IsAutoStop, IsRiskAutoStop, CurrentLevel, LogMode, StopMode, SpeedProfile
     global CheckboxUseBattleItems, CheckboxUseHealthBoost, CheckboxUseAttackBoost, CheckboxUseCashProfit, CheckboxUseItemLuck
-    global EditRiskHpRatio
+    global EditRiskHpRatio, IniFilePath
+
+    startGuard := TeamPresetValidateStartAllowed(IsTeamPresetRecordingInProgress())
+    if (!startGuard["success"]) {
+        MsgBox(startGuard["error"], "Team Preset", "Icon!")
+        return
+    }
+
+    presetCheck := TeamPresetValidateActiveForStart(IniFilePath)
+    if (!presetCheck["success"]) {
+        MsgBox(presetCheck["error"], "Team Preset", "Icon!")
+        return
+    }
 
     selectedStopMode := DropLevelMode.Text
     manualLevelValue := EditLevelToStopTextbox.Value
@@ -199,6 +224,7 @@ StartButtonClicked(*) {
     SaveMacroConfig(manualLevelValue, savedRepeat, selectedStopMode, LogMode, itemSettings, SpeedProfile, riskSettings)
     RunLogger.Init(LogMode)
     IsFarming := true
+    SetTeamPresetControlsForFarming(true)
     CurrentLevel := 0
     MacroEventManager.Broadcast("LevelUpdated", CurrentLevel)
 
@@ -289,6 +315,7 @@ ResetGUIVisuals(*) {
     StartButton.Enabled := true
     StartButton.Text := "&Start"
     StopButton.Enabled := false
+    SetTeamPresetControlsForFarming(false)
     TextStatus.Text := "Status: Idle"
     ToolTip()
     Highlight()
